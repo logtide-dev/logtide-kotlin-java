@@ -24,7 +24,7 @@ internal class OtelServerSpan private constructor(
     override val spanId: String = span.spanContext.spanId
 
     @Volatile
-    private var hasError = false
+    private var lastError: Throwable? = null
 
     override fun setRoute(route: String?) {
         if (route.isNullOrBlank()) return
@@ -34,13 +34,17 @@ internal class OtelServerSpan private constructor(
 
     override fun setStatusCode(code: Int) {
         span.setAttribute("http.status_code", code.toLong())
-        if (code >= 500 && !hasError) span.setStatus(StatusCode.ERROR, "HTTP $code")
+        // The status decides: 5xx is an error (with the recorded error's message
+        // when there is one), anything below keeps the span unset
+        if (code >= 500) {
+            val error = lastError
+            span.setStatus(StatusCode.ERROR, error?.let { it.message ?: it.javaClass.simpleName } ?: "HTTP $code")
+        }
     }
 
     override fun recordException(error: Throwable) {
         span.recordException(error)
-        span.setStatus(StatusCode.ERROR, error.message ?: error.javaClass.simpleName)
-        hasError = true
+        lastError = error
     }
 
     override fun activate(): AutoCloseable = context.makeCurrent()

@@ -212,4 +212,27 @@ class LogTideOpenTelemetryTest {
         assertTrue(!b.parentSpanContext.isValid)
         assertTrue(b.traceId != "0".repeat(32))
     }
+
+    @Test
+    fun `a recorded exception alone does not make the server span an error`() {
+        val collector = SpanCollector()
+        testProvider(collector)
+        val start = ActiveTraceContext.serverSpanStarter!!
+
+        val notFound = start("GET", "/a") { null }!!
+        notFound.recordException(IllegalArgumentException("gone"))
+        notFound.setStatusCode(404)
+        notFound.end()
+
+        val failed = start("GET", "/b") { null }!!
+        failed.recordException(IllegalStateException("kaput"))
+        failed.setStatusCode(500)
+        failed.end()
+
+        val (a, b) = collector.spans.toList()
+        assertEquals(io.opentelemetry.api.trace.StatusCode.UNSET, a.status.statusCode)
+        assertEquals(1, a.events.count { it.name == "exception" })
+        assertEquals(io.opentelemetry.api.trace.StatusCode.ERROR, b.status.statusCode)
+        assertEquals("kaput", b.status.description)
+    }
 }

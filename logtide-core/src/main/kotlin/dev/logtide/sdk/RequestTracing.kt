@@ -54,8 +54,24 @@ class RequestTrace internal constructor(
         safe { span?.setStatusCode(code) }
     }
 
+    /** Add the `exception` event. Whether the span is an error is decided by the status, see [complete]. */
     fun recordException(error: Throwable) {
         safe { span?.recordException(error) }
+    }
+
+    /**
+     * Record the outcome of the request. The final HTTP status decides whether
+     * the span is an error: below 500 the `exception` event stays but the span
+     * is not an error; 5xx is, and so is an escaped error nobody mapped to a
+     * status. A client that goes away is not an error and gets no status.
+     *
+     * @param responseStatus the status on the response now, null when unknown
+     * @param escaped true when [error] escaped the handler and the container will
+     *   still choose the status; false when [responseStatus] is already final
+     */
+    fun complete(responseStatus: Int?, error: Throwable?, escaped: Boolean) {
+        if (error != null) recordException(error)
+        HttpFailures.finalStatus(responseStatus, error, escaped)?.let { setStatusCode(it) }
     }
 
     /** Restore the previous current span and end the server span. */
