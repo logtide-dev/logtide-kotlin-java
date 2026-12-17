@@ -5,7 +5,7 @@
 <h1 align="center">LogTide Kotlin SDK</h1>
 
 <p align="center">
-  <a href="https://central.sonatype.com/artifact/io.github.logtide-dev/logtide-sdk-kotlin"><img src="https://img.shields.io/maven-central/v/io.github.logtide-dev/logtide-sdk-kotlin?color=blue" alt="Maven Central"></a>
+  <a href="https://central.sonatype.com/artifact/io.github.logtide-dev/logtide-core"><img src="https://img.shields.io/maven-central/v/io.github.logtide-dev/logtide-core?color=blue" alt="Maven Central"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
   <a href="https://kotlinlang.org"><img src="https://img.shields.io/badge/Kotlin-1.9+-purple.svg" alt="Kotlin"></a>
   <a href="https://github.com/logtide-dev/logtide-sdk-kotlin/releases"><img src="https://img.shields.io/github/v/release/logtide-dev/logtide-sdk-kotlin" alt="Release"></a>
@@ -34,8 +34,8 @@
 
 ## Requirements
 
-- JVM 11 or higher
-- Kotlin 1.9+ (or Java 11+ for Java interop)
+- JVM 17 or higher
+- Kotlin 1.9+ (or Java 17+ for Java interop)
 - Gradle or Maven
 
 ## Installation

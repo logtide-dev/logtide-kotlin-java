@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ktor: the request context (span, scope, trace id) is installed through a forwarding dispatcher. With an unchanged dispatcher, a handler that suspended and resumed on another thread left its span current on a pooled thread, so the next request joined that trace
 - README documents the preset and the integrations, lists the real artifact ids at 0.10.0, and no longer uses made up trace ids or `X-Trace-ID`
 
+### Security
+
+- `logtide-otel`: OpenTelemetry 1.44.1 to 1.69.0. 1.44.1 is affected by GHSA-ccrj-gw8r-854m (quadratic CPU in W3C `tracestate` parsing, fixed in 1.67.0) and GHSA-rcgg-9c38-7xpx (unbounded allocation in W3C baggage parsing, fixed in 1.62.0). Both are reachable from an inbound `traceparent`/`tracestate`/`baggage` header, and `opentelemetry-api` is exposed as an `api` dependency of the module
+- `logtide-otel`: the OTLP exporter now sends with the JDK HTTP client (`opentelemetry-exporter-sender-jdk`) and the OkHttp sender is excluded. OpenTelemetry 1.67+ depends on OkHttp 5, which would replace the OkHttp 4.12 that `logtide-core` is built against. No other module's runtime dependencies changed
+- Nothing else that is published has a known advisory: the runtime dependencies of `logtide-core`, `-spring`, `-ktor`, `-jakarta` and `-logback` are clean. Spring, Ktor, Servlet and Logback are `compileOnly`, so users keep their own versions
+- Build and test dependencies only (not shipped): Spring Boot 3.5.16 / Spring Framework 6.2.19, Ktor 2.3.13, Logback 1.5.38. The Spring module now compiles against `spring-webmvc` and the Servlet API instead of the whole Boot web starter, which removes Tomcat and Jackson from its build classpath. The modules still compile and pass their tests against Spring Boot 3.2.0, Ktor 2.3.7 and Logback 1.4.14
+
 ## [0.9.8] - 2026-06-11
 
 ### Added
