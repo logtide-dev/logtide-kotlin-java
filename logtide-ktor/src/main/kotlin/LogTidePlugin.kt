@@ -15,8 +15,6 @@ import io.ktor.http.content.*
 import io.ktor.server.application.*
 import io.ktor.server.application.hooks.ResponseSent
 import io.ktor.server.request.*
-import io.ktor.server.routing.Route
-import io.ktor.server.routing.Routing
 import io.ktor.util.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -74,24 +72,6 @@ private fun finishRequestTrace(call: ApplicationCall) {
         escaped = false,
     )
     trace.end()
-}
-
-/**
- * Route template of a Ktor route (`/users/{id}`): constant and parameter
- * segments only, without method, header or query selectors.
- */
-private fun routeTemplate(route: Route): String? {
-    val segments = ArrayDeque<String>()
-    var current: Route? = route
-    while (current != null) {
-        val text = current.selector.toString()
-        if (text.isNotEmpty() && text != "/" && !text.startsWith("(") && !text.startsWith("[")) {
-            segments.addFirst(text.trim('/'))
-        }
-        current = current.parent
-    }
-    val path = segments.filter { it.isNotEmpty() }.joinToString("/")
-    return if (path.isEmpty()) null else "/$path"
 }
 
 /**
@@ -293,8 +273,8 @@ val LogTidePlugin = createApplicationPlugin(
     }
 
     // The route is only known once routing has matched the call
-    application.environment.monitor.subscribe(Routing.RoutingCallStarted) { routingCall ->
-        routingCall.attributes.getOrNull(RequestTraceKey)?.setRoute(routeTemplate(routingCall.route))
+    RouteLookup.onRouteMatched(application) { routingCall, template ->
+        routingCall.attributes.getOrNull(RequestTraceKey)?.setRoute(template)
     }
 
     // Intercept the call pipeline to propagate the trace in coroutine context

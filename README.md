@@ -441,6 +441,8 @@ LogTide provides ready-to-use middleware for popular frameworks.
 
 Automatically log HTTP requests and responses in Ktor applications.
 
+Works on Ktor 2.3.x (built against 2.3.13, tested on 2.3.7 and 2.3.13) and on Ktor 3.x (the same jar is tested on 3.6.3; a Ktor 3 project needs Kotlin 2.x itself). Ktor 2.0 to 2.2 are untested.
+
 ```kotlin
 import dev.logtide.sdk.ktor.LogTidePlugin
 import io.ktor.server.application.*
