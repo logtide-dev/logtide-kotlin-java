@@ -29,7 +29,7 @@ fun main() = runBlocking {
     }
 
     // With trace ID context
-    client.withTraceId("request-123") {
+    client.withTraceId("4bf92f3577b34da6a3ce929d0e0e4736") {
         client.info("api", "Processing request")
         client.info("database", "Querying users")
         client.info("api", "Sending response")

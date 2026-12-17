@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-17
+
+### Added
+
+- **`LogTideOpenTelemetry.createSdk`**: same configuration as `create`, returns an `OpenTelemetrySdk` registered as the global OpenTelemetry with the W3C trace context and baggage propagators, so instrumentation libraries pick it up. `registerGlobal = false` skips the registration. `create` is unchanged and still returns a bare `SdkTracerProvider`
+- `LogTideOpenTelemetry.install(provider)` wires a provider you built yourself (log correlation and the span hooks below)
+- **Server spans in the Spring, Ktor and Jakarta integrations**: with the preset configured and no active span, each request opens a `SERVER` span named `{METHOD} {route template}` (Spring handler pattern, Ktor route), just `{METHOD}` when no route is known. It carries `http.method`, `http.target`, `http.route` and `http.status_code`, continues an inbound `traceparent` and `tracestate`, records exceptions (`exception` event, status ERROR) and marks 5xx as ERROR. Request logs carry its trace and span ids
+- **`TraceparentInterceptor` opens a `CLIENT` span** per call when the preset is configured, and sends its `traceparent` with the real sampled flag plus `tracestate`
+- `LogTideSampler`: parent-based sampler. The rate applies to roots only and is decided by trace id (keep when the last 56 bits are at or above `ceil((1 - rate) * 2^56)`); a kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>` so LogTide can scale counts, and children keep it
+- Core stays free of OpenTelemetry: `ActiveTraceContext` gained `detailsProvider`, `serverSpanStarter` and `clientSpanStarter` hooks, plus the `ActiveSpan`, `ServerSpan` and `ClientSpan` types and `RequestTracing`
+- `Scope.setTraceContext(traceId, spanId, sampled, traceState)`, `Scope.traceSampled()` and `Scope.traceState()`
+- `SDK_NAME` and `SDK_VERSION` are public. Spans use the instrumentation scope `logtide-kotlin` with the SDK version
+
+### Changed
+
+- `LogTideOpenTelemetry.create` samples with `LogTideSampler` instead of the ratio sampler. Which traces are kept for a given rate can differ from 0.9
+- With the preset configured, the web integrations no longer generate their own trace id: request logs carry the trace and span id of the server span. The legacy `X-Trace-ID` header is only read without the preset
+- The Spring interceptor and the Jakarta filter skip error dispatches (`/error`), which belong to the request that failed. Before they logged a second, unrelated request
+- `TraceparentInterceptor` sends the real sampled flag (it always sent `01`) and forwards `tracestate`. Without a span, the flag and `tracestate` of the inbound request are used
+- The Ktor span is ended by the call pipeline interceptor, which is now always installed. `useDefaultInterceptor = false` still disables the scope and trace id propagation
+- README documents the preset and the integrations, and no longer uses made up trace ids or `X-Trace-ID`
+
 ## [0.9.8] - 2026-06-11
 
 ### Added

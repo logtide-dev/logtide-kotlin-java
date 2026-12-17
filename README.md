@@ -25,7 +25,7 @@
 - ✅ **Max buffer size** with drop policy to prevent memory leaks
 - ✅ **Query API** for searching and filtering logs
 - ✅ **Live tail** with Server-Sent Events (SSE)
-- ✅ **Trace ID context** for distributed tracing
+- ✅ **Distributed tracing**: OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
 - ✅ **Global metadata** added to all logs
 - ✅ **Structured error serialization**
 - ✅ **Internal metrics** (logs sent, errors, latency, etc.)
@@ -195,40 +195,122 @@ Generated log metadata:
 
 ---
 
-## Trace ID Context
+## Tracing
 
-Track requests across services with trace IDs.
+### OpenTelemetry preset
 
-### Manual Trace ID
+The `logtide-otel` module configures the official OpenTelemetry SDK to export spans to LogTide
+(`/v1/otlp/traces`, `X-API-Key`) and makes every log captured inside a span carry that span's
+`trace_id` and `span_id`.
 
 ```kotlin
-client.setTraceId("request-123")
+dependencies {
+    implementation("io.github.logtide-dev:logtide-otel:0.10.0")
+}
+```
+
+```kotlin
+import dev.logtide.sdk.otel.LogTideOpenTelemetry
+
+val sdk = LogTideOpenTelemetry.createSdk(
+    dsn = "https://lp_your_api_key_here@logs.example.com", // or apiUrl = ..., apiKey = ...
+    service = "checkout",
+    environment = "production",   // deployment.environment
+    release = "1.4.2",            // service.version
+    tracesSampleRate = 0.25,      // applies to root spans only
+)
+
+// on shutdown
+sdk.close()
+```
+
+`createSdk` registers the global OpenTelemetry instance and the W3C trace context and baggage
+propagators, so instrumentation libraries pick it up. It throws `IllegalStateException` if a global
+instance is already set; pass `registerGlobal = false` to skip the registration.
+
+```kotlin
+fun createSdk(
+    apiUrl: String? = null, apiKey: String? = null, dsn: String? = null,
+    service: String, environment: String? = null, release: String? = null,
+    tracesSampleRate: Double = 1.0, registerGlobal: Boolean = true,
+): OpenTelemetrySdk
+```
+
+`LogTideOpenTelemetry.create(...)` (same parameters except `registerGlobal`) still returns a bare
+`SdkTracerProvider`, without registering anything global. To wire a provider you built yourself, call
+`LogTideOpenTelemetry.install(provider)` and use `LogTideSampler.create(rate)` as its sampler.
+
+Sampling happens once per trace. The rate applies only to roots and is decided by trace id;
+children and requests carrying a `traceparent` follow the parent (flag `00` means the spans are not
+exported, the logs still are). A kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>`
+so LogTide can scale the counts, and the `tracestate` is passed on to downstream services.
+
+Spans are created with the standard OpenTelemetry API:
+
+```kotlin
+val tracer = sdk.getTracer("checkout")
+val span = tracer.spanBuilder("charge-card").startSpan()
+span.makeCurrent().use {
+    client.info("charging card") // carries this span's trace_id and span_id
+}
+span.end()
+```
+
+### Web frameworks
+
+With the preset configured, the Spring Boot interceptor, the Ktor plugin and the Jakarta filter open a
+`SERVER` span for each request unless a span is already active (for example from the OpenTelemetry
+Java agent). The span is named `{METHOD} {route template}` (`GET /users/{id}`) or just `{METHOD}`
+when no route is known, never the raw path. An inbound `traceparent` is the parent, unhandled
+exceptions are recorded on the span, and HTTP 5xx marks it as an error. Request logs carry the span's
+trace and span ids.
+
+- Spring Boot: the route is the matched handler pattern.
+- Ktor: the route is the matched route (`/api/users/{id}`).
+- Jakarta filter: the span is named `{METHOD}`, plus the Spring handler pattern when Spring MVC matched one.
+
+Without the preset these integrations read the inbound `traceparent` and tag the logs with its trace
+id; spans are not created.
+
+### Outgoing calls
+
+`TraceparentInterceptor` propagates the trace on OkHttp calls. With the preset configured it opens a
+`CLIENT` span per call and sends that span's `traceparent` (with its real sampled flag) and `tracestate`:
+
+```kotlin
+val httpClient = OkHttpClient.Builder()
+    .addInterceptor(TraceparentInterceptor())
+    .build()
+```
+
+Without the preset it sends the trace context of the active span or of the current scope. For other
+HTTP clients use the matching OpenTelemetry instrumentation library.
+
+### Trace IDs without OpenTelemetry
+
+Trace IDs are 32 lowercase hex characters (W3C format). Set one by hand to correlate logs yourself:
+
+```kotlin
+client.setTraceId("4bf92f3577b34da6a3ce929d0e0e4736")
 
 client.info("api", "Request received")
 client.info("database", "Querying users")
-client.info("api", "Response sent")
 
 client.setTraceId(null) // Clear context
 ```
 
-### Scoped Trace ID
-
 ```kotlin
-client.withTraceId("request-456") {
+client.withTraceId("4bf92f3577b34da6a3ce929d0e0e4736") {
     client.info("api", "Processing in context")
-    client.warn("cache", "Cache miss")
 }
 // Trace ID automatically restored after block
-```
 
-### Auto-Generated Trace ID
-
-```kotlin
 client.withNewTraceId {
     client.info("worker", "Background job started")
-    client.info("worker", "Job completed")
 }
 ```
+
+An explicit trace ID wins over the active span, which wins over the scope and the client-level ID.
 
 ---
 
@@ -275,7 +357,7 @@ val result = client.query(
 ### Get Logs by Trace ID
 
 ```kotlin
-val logs = client.getByTraceId("trace-123")
+val logs = client.getByTraceId("4bf92f3577b34da6a3ce929d0e0e4736")
 println("Trace has ${logs.size} logs")
 ```
 
@@ -388,10 +470,11 @@ fun Application.module() {
             metadata
         }
         
-        // Extract trace ID from incoming requests (if any)
-        // useful for using in combination with the CallId plugin
+        // Extract the trace ID from incoming requests. The default reads the W3C
+        // traceparent header; return null to generate one. Only used without the
+        // OpenTelemetry preset: with it the trace comes from the request's span.
         extractTraceIdFromCall = { call ->
-            call.request.headers["X-Trace-ID"]
+            TraceContext.parseTraceparent(call.request.headers["traceparent"])?.traceId
         }
         
         // Whether to use the default interceptor to propagate trace IDs in call context
