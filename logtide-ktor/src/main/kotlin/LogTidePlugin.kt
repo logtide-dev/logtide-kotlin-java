@@ -4,6 +4,9 @@
 package dev.logtide.sdk.ktor
 
 import dev.logtide.sdk.LogTideClient
+import dev.logtide.sdk.RequestTrace
+import dev.logtide.sdk.RequestTracing
+import dev.logtide.sdk.Scope
 import dev.logtide.sdk.ScopeContext
 import dev.logtide.sdk.TraceContext
 import dev.logtide.sdk.TraceIdElement
@@ -11,7 +14,10 @@ import dev.logtide.sdk.models.LogTideClientOptions
 import io.ktor.http.content.*
 import io.ktor.server.application.*
 import io.ktor.server.request.*
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.Routing
 import io.ktor.util.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -32,8 +38,34 @@ val LogTideClientKey = AttributeKey<LogTideClient>("LogTideClient")
  */
 private val TraceIdAttributeKey = AttributeKey<String>("LogTideTraceId")
 
+private val RequestTraceKey = AttributeKey<RequestTrace>("LogTideRequestTrace")
+private val RequestScopeKey = AttributeKey<Scope>("LogTideRequestScope")
+
+/**
+ * Route template of a Ktor route (`/users/{id}`): constant and parameter
+ * segments only, without method, header or query selectors.
+ */
+private fun routeTemplate(route: Route): String? {
+    val segments = ArrayDeque<String>()
+    var current: Route? = route
+    while (current != null) {
+        val text = current.selector.toString()
+        if (text.isNotEmpty() && text != "/" && !text.startsWith("(") && !text.startsWith("[")) {
+            segments.addFirst(text.trim('/'))
+        }
+        current = current.parent
+    }
+    val path = segments.filter { it.isNotEmpty() }.joinToString("/")
+    return if (path.isEmpty()) null else "/$path"
+}
+
 /**
  * Ktor plugin for automatic HTTP request/response logging
+ *
+ * With the OpenTelemetry preset (`logtide-otel`) configured, each request gets
+ * a SERVER span named `{METHOD} {route template}` (just `{METHOD}` when no
+ * route matched) unless a span is already active, and request logs carry its
+ * trace and span ids.
  *
  * Example usage:
  * ```kotlin
@@ -186,52 +218,77 @@ val LogTidePlugin = createApplicationPlugin(
             return@onCall
         }
 
-        // Extract or generate trace ID (always have one for coroutine propagation)
-        val traceId = config.extractTraceIdFromCall(call)
-            ?: TraceContext.generateTraceId()
+        // Per-request scope isolation (spec 004 §6): breadcrumbs/user/tags
+        // set inside the handler stay local to this request.
+        val scope = ScopeContext.current().clone()
+
+        // Active span, new SERVER span (preset configured), or the inbound
+        // trace id (always one, for coroutine propagation)
+        val trace = RequestTracing.begin(
+            call.request.httpMethod.value,
+            call.request.path(),
+            scope,
+            { call.request.headers[it] },
+            legacyTraceId = { config.extractTraceIdFromCall(call) ?: TraceContext.generateTraceId() },
+        )
+        val traceId = trace.traceId
 
         // Store trace ID for coroutine propagation
         call.attributes.put(TraceIdAttributeKey, traceId)
+        call.attributes.put(RequestTraceKey, trace)
+        call.attributes.put(RequestScopeKey, scope)
 
         // Set ThreadLocal for backwards compatibility with non-suspend code
         client.setTraceId(traceId)
 
         // Log request
         if (config.logRequests) {
-            client.info(
-                config.serviceName,
-                "Request received",
-                config.extractMetadataFromIncomingCall(call, traceId)
-            )
+            trace.withSpan {
+                client.info(
+                    config.serviceName,
+                    "Request received",
+                    config.extractMetadataFromIncomingCall(call, traceId)
+                )
+            }
         }
 
         // Store start time for response logging
         call.attributes.put(StartTimeKey, startTime)
     }
 
-    if (config.useDefaultInterceptor) {
-        // Intercept the call pipeline to propagate trace ID in coroutine context
-        // This ensures all coroutines in the request handler have access to the trace ID
-        application.intercept(ApplicationCallPipeline.Call) {
-            val traceId = call.attributes.getOrNull(TraceIdAttributeKey)
+    // The route is only known once routing has matched the call
+    application.environment.monitor.subscribe(Routing.RoutingCallStarted) { routingCall ->
+        routingCall.attributes.getOrNull(RequestTraceKey)?.setRoute(routeTemplate(routingCall.route))
+    }
 
-            // Per-request scope isolation (spec 004 §6): breadcrumbs/user/tags
-            // set inside the handler stay local to this request.
-            val scope = ScopeContext.current().clone()
-            if (traceId != null) scope.setTraceContext(traceId)
-            val scopeElement = ScopeContext.asContextElement(scope)
+    // Intercept the call pipeline to propagate the trace in coroutine context
+    // and to end the server span. The trace ID and scope elements make sure all
+    // coroutines in the request handler have access to them.
+    application.intercept(ApplicationCallPipeline.Call) {
+        val trace = call.attributes.getOrNull(RequestTraceKey)
+        val traceId = call.attributes.getOrNull(TraceIdAttributeKey)
+        val scope = call.attributes.getOrNull(RequestScopeKey)
 
-            if (traceId != null) {
-                // Wrap the entire call execution with TraceIdElement
-                // This propagates the trace ID to all child coroutines
-                withContext(TraceIdElement(traceId) + scopeElement) {
-                    proceed()
-                }
-            } else {
-                withContext(scopeElement) {
-                    proceed()
-                }
+        var context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+        if (config.useDefaultInterceptor) {
+            if (scope != null) context += ScopeContext.asContextElement(scope)
+            if (traceId != null) context += TraceIdElement(traceId)
+        }
+        trace?.span?.let { context += it.coroutineContext() }
+
+        try {
+            withContext(context) {
+                proceed()
             }
+        } catch (e: CancellationException) {
+            // client went away: nothing to record, the span still ends
+            throw e
+        } catch (e: Throwable) {
+            trace?.recordException(e)
+            throw e
+        } finally {
+            call.response.status()?.value?.let { trace?.setStatusCode(it) }
+            trace?.end()
         }
     }
 
@@ -260,11 +317,15 @@ val LogTidePlugin = createApplicationPlugin(
             }
 
             val metadata = config.extractMetadataFromOutgoingContent(call, effectiveTraceId, duration)
-            client.info(
-                config.serviceName,
-                "Response sent",
-                metadata
-            )
+            val trace = call.attributes.getOrNull(RequestTraceKey)
+            val log = {
+                client.info(
+                    config.serviceName,
+                    "Response sent",
+                    metadata
+                )
+            }
+            if (trace != null) trace.withSpan(log) else log()
         }
 
         // Clear trace ID (ThreadLocal cleanup)

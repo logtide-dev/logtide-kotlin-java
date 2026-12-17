@@ -3,16 +3,25 @@
 package dev.logtide.sdk.spring
 
 import dev.logtide.sdk.LogTideClient
+import dev.logtide.sdk.RequestTrace
+import dev.logtide.sdk.RequestTracing
 import dev.logtide.sdk.Scope
 import dev.logtide.sdk.ScopeContext
-import dev.logtide.sdk.TraceContext
+import jakarta.servlet.DispatcherType
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
+import org.springframework.web.servlet.DispatcherServlet
 import org.springframework.web.servlet.HandlerInterceptor
+import org.springframework.web.servlet.HandlerMapping
 
 /**
  * Spring Boot HandlerInterceptor for automatic HTTP request/response logging
+ *
+ * With the OpenTelemetry preset (`logtide-otel`) configured, each request gets
+ * a SERVER span named `{METHOD} {route pattern}` (just `{METHOD}` when no
+ * handler matched) unless a span is already active, and request logs carry its
+ * trace and span ids.
  *
  * Example usage:
  * ```kotlin
@@ -54,7 +63,7 @@ class LogTideInterceptor(
     companion object {
         private const val START_TIME_ATTR = "logtide.startTime"
         private const val PREVIOUS_SCOPE_ATTR = "logtide.previousScope"
-        private const val TRACE_ID_HEADER = "X-Trace-ID"
+        private const val TRACE_ATTR = "logtide.trace"
     }
 
     override fun preHandle(
@@ -64,24 +73,28 @@ class LogTideInterceptor(
     ): Boolean {
         val path = request.requestURI
 
-        // Skip health checks and specified paths
-        if (shouldSkip(path)) {
+        // Skip health checks and specified paths. Error dispatches (/error)
+        // belong to the request that failed, which is already traced.
+        if (shouldSkip(path) || request.dispatcherType == DispatcherType.ERROR) {
             return true
         }
 
-        // Resolve the inbound trace context (spec 005 §2):
-        // W3C traceparent -> legacy X-Trace-ID -> generated W3C trace id.
-        val traceId = TraceContext.resolveTraceId(
-            request.getHeader(TraceContext.TRACEPARENT_HEADER),
-            request.getHeader(TRACE_ID_HEADER),
-        )
-        client.setTraceId(traceId)
-
-        // Per-request scope isolation: push a clone, restored in afterCompletion
+        // Per-request scope isolation: push a clone, restored in afterCompletion.
+        // The trace comes from the active span, a new SERVER span (preset
+        // configured) or the inbound traceparent -> legacy X-Trace-ID -> generated.
         val scope = ScopeContext.current().clone()
-        scope.setTraceContext(traceId)
+        val trace = RequestTracing.begin(
+            request.method,
+            path,
+            scope,
+            { request.getHeader(it) },
+        )
+        client.setTraceId(trace.traceId)
         val previous = ScopeContext.activate(scope)
         request.setAttribute(PREVIOUS_SCOPE_ATTR, PreviousScope(previous))
+        request.setAttribute(TRACE_ATTR, trace)
+        trace.activate()
+        trace.setRoute(routeOf(request))
 
         // Store start time
         request.setAttribute(START_TIME_ATTR, System.currentTimeMillis())
@@ -111,9 +124,17 @@ class LogTideInterceptor(
     ) {
         val path = request.requestURI
 
-        if (shouldSkip(path)) {
+        if (shouldSkip(path) || request.dispatcherType == DispatcherType.ERROR) {
             return
         }
+
+        val trace = request.getAttribute(TRACE_ATTR) as? RequestTrace
+        // An exception that escaped, or one an exception resolver turned into a 5xx
+        val failure = ex
+            ?: (request.getAttribute(DispatcherServlet.EXCEPTION_ATTRIBUTE) as? Throwable)
+                ?.takeIf { response.status >= 500 }
+        if (failure != null) trace?.recordException(failure)
+        trace?.setStatusCode(response.status)
 
         val startTime = request.getAttribute(START_TIME_ATTR) as? Long
         val duration = startTime?.let { System.currentTimeMillis() - it }
@@ -148,7 +169,9 @@ class LogTideInterceptor(
             )
         }
 
-        // Clear trace ID context and restore the outer scope
+        // End the server span, clear trace ID context and restore the outer scope
+        trace?.end()
+        request.removeAttribute(TRACE_ATTR)
         client.setTraceId(null)
         (request.getAttribute(PREVIOUS_SCOPE_ATTR) as? PreviousScope)?.let {
             ScopeContext.restore(it.scope)
@@ -158,6 +181,12 @@ class LogTideInterceptor(
 
     /** Wrapper so a null previous scope can travel through request attributes. */
     private class PreviousScope(val scope: Scope?)
+
+    /** Matched handler pattern, e.g. `/users/{id}`; null when none (or the catch-all). */
+    private fun routeOf(request: HttpServletRequest): String? {
+        val pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE) as? String
+        return pattern?.takeIf { it.isNotBlank() && it != "/**" }
+    }
 
     private fun shouldSkip(path: String): Boolean {
         if (skipHealthCheck && (path == "/health" || path == "/actuator/health")) {

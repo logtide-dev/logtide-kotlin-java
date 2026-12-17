@@ -3,7 +3,7 @@
 package dev.logtide.sdk.jakarta
 
 import dev.logtide.sdk.LogTideClient
-import dev.logtide.sdk.TraceContext
+import dev.logtide.sdk.RequestTracing
 import dev.logtide.sdk.withScope
 import jakarta.servlet.*
 import jakarta.servlet.http.HttpServletRequest
@@ -14,6 +14,11 @@ import org.slf4j.LoggerFactory
  * Jakarta Servlet Filter for automatic HTTP request/response logging
  *
  * Compatible with any Jakarta Servlet-based framework (Tomcat, Jetty, etc.)
+ *
+ * With the OpenTelemetry preset (`logtide-otel`) configured, each request gets
+ * a SERVER span unless one is already active; request logs carry its trace and
+ * span ids. The span is named `{METHOD}`, or `{METHOD} {pattern}` when Spring
+ * MVC matched a handler.
  *
  * Example usage (web.xml):
  * ```xml
@@ -54,7 +59,8 @@ class LogTideFilter(
 
     companion object {
         private const val START_TIME_ATTR = "logtide.startTime"
-        private const val TRACE_ID_HEADER = "X-Trace-ID"
+        private const val SPRING_BEST_MATCHING_PATTERN =
+            "org.springframework.web.servlet.HandlerMapping.bestMatchingPattern"
     }
 
     override fun init(filterConfig: FilterConfig?) {
@@ -73,24 +79,26 @@ class LogTideFilter(
 
         val path = request.requestURI
 
-        // Skip health checks and specified paths
-        if (shouldSkip(path)) {
+        // Skip health checks and specified paths. Error dispatches belong to the
+        // request that failed, which is already traced.
+        if (shouldSkip(path) || request.dispatcherType == DispatcherType.ERROR) {
             chain.doFilter(request, response)
             return
         }
 
-        // Resolve the inbound trace context (spec 005 §2):
-        // W3C traceparent -> legacy X-Trace-ID -> generated W3C trace id.
-        val traceId = TraceContext.resolveTraceId(
-            request.getHeader(TraceContext.TRACEPARENT_HEADER),
-            request.getHeader(TRACE_ID_HEADER),
-        )
-        client.setTraceId(traceId)
-
         // Per-request scope isolation: breadcrumbs/user/tags set inside the
-        // request stay local to it (spec 004 §6).
+        // request stay local to it. The trace comes from the active span, a new
+        // SERVER span (preset configured) or the inbound traceparent -> legacy
+        // X-Trace-ID -> generated.
         withScope { scope ->
-            scope.setTraceContext(traceId)
+            val trace = RequestTracing.begin(
+                request.method,
+                path,
+                scope,
+                { request.getHeader(it) },
+            )
+            client.setTraceId(trace.traceId)
+            trace.activate()
 
             val startTime = System.currentTimeMillis()
             request.setAttribute(START_TIME_ATTR, startTime)
@@ -116,8 +124,14 @@ class LogTideFilter(
                 chain.doFilter(request, response)
             } catch (e: Throwable) {
                 exception = e
+                trace.recordException(e)
                 throw e
             } finally {
+                trace.setRoute(
+                    (request.getAttribute(SPRING_BEST_MATCHING_PATTERN) as? String)
+                        ?.takeIf { it.isNotBlank() && it != "/**" }
+                )
+                trace.setStatusCode(response.status)
                 val duration = System.currentTimeMillis() - startTime
 
                 // Log error if exception occurred
@@ -150,8 +164,9 @@ class LogTideFilter(
                     )
                 }
 
-                // Clear trace ID context
+                // Clear trace ID context and end the server span
                 client.setTraceId(null)
+                trace.end()
             }
         }
     }
