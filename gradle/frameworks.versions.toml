@@ -17,6 +17,7 @@ opentelemetry-exporter-otlp = { module = "io.opentelemetry:opentelemetry-exporte
 
 # Test
 ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref = "ktor" }
+ktor-server-status-pages = { module = "io.ktor:ktor-server-status-pages", version.ref = "ktor" }
 ktor-server-content-negotiation = { module = "io.ktor:ktor-server-content-negotiation", version.ref = "ktor" }
 ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
 
@@ -25,6 +26,6 @@ spring-webmvc = { module = "org.springframework:spring-webmvc", version = "6.1.1
 spring-boot-test = { module = "org.springframework.boot:spring-boot-test", version.ref = "spring-boot" }
 
 [bundles]
-test-ktor = ["ktor-server-test-host", "ktor-server-content-negotiation", "ktor-serialization-kotlinx-json"]
+test-ktor = ["ktor-server-test-host", "ktor-server-status-pages", "ktor-server-content-negotiation", "ktor-serialization-kotlinx-json"]
 test-spring = ["spring-test", "spring-webmvc", "spring-boot-test"]
 test-jakarta = ["jakarta-servlet-api"]

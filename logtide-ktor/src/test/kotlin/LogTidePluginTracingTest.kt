@@ -17,7 +17,6 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertEquals
-import kotlin.test.assertFails
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -111,8 +110,9 @@ class LogTidePluginTracingTest {
 
     @Test
     fun `an unhandled exception is recorded on the span`() = testApplication {
-        application { setup() }
-        assertFails { client.get("/api/boom") }
+        // answers 500 the way a real engine does (the test host would just rethrow)
+        application { statusPages(HttpStatusCode.InternalServerError) }
+        client.get("/api/boom")
         val span = collector.spans.single()
         assertEquals("GET /api/boom", span.name)
         assertEquals(StatusCode.ERROR, span.status.statusCode)
@@ -132,5 +132,82 @@ class LogTidePluginTracingTest {
         // beforeSend runs before the client-level trace id is applied, so check the
         // log written from the handler, which gets its trace id from the scope
         assertEquals("4bf92f3577b34da6a3ce929d0e0e4736", logs.single { it.message == "handled" }.traceId)
+    }
+
+    // ---- StatusPages answers: the final status decides ----
+
+    class Gone : RuntimeException("gone")
+
+    private fun Application.statusPages(mapped: HttpStatusCode, slow: Boolean = false) {
+        install(io.ktor.server.plugins.statuspages.StatusPages) {
+            exception<Throwable> { call, cause ->
+                if (slow) delay(60)
+                call.respondText("mapped ${cause.message}", status = mapped)
+            }
+        }
+        setup()
+        routing {
+            get("/gone") { delay(60); throw Gone() }
+            get("/bad") { throw io.ktor.server.plugins.BadRequestException("bad input") }
+            get("/missing") { throw io.ktor.server.plugins.NotFoundException("nothing") }
+        }
+    }
+
+    private fun status(span: io.opentelemetry.sdk.trace.data.SpanData) =
+        span.attributes.get(AttributeKey.longKey("http.status_code"))
+
+    @Test
+    fun `an exception that StatusPages maps to 404 is not an error and the span waits for the answer`() = testApplication {
+        application { statusPages(HttpStatusCode.NotFound, slow = true) }
+        assertEquals(HttpStatusCode.NotFound, client.get("/gone").status)
+        val span = collector.spans.single()
+        assertEquals(StatusCode.UNSET, span.status.statusCode)
+        assertEquals(404L, status(span))
+        assertEquals(1, span.events.count { it.name == "exception" })
+        val ms = (span.endEpochNanos - span.startEpochNanos) / 1_000_000
+        assertTrue(ms >= 115, "duration must include the handler and the StatusPages answer, got $ms ms")
+        assertTrue(logs.any { it.message == "Response sent" })
+    }
+
+    @Test
+    fun `BadRequestException and NotFoundException answered by StatusPages as 400 and 404 are not errors`() = testApplication {
+        application {
+            install(io.ktor.server.plugins.statuspages.StatusPages) {
+                exception<io.ktor.server.plugins.BadRequestException> { call, _ -> call.respond(HttpStatusCode.BadRequest) }
+                exception<io.ktor.server.plugins.NotFoundException> { call, _ -> call.respond(HttpStatusCode.NotFound) }
+            }
+            setup()
+            routing {
+                get("/bad") { throw io.ktor.server.plugins.BadRequestException("bad input") }
+                get("/missing") { throw io.ktor.server.plugins.NotFoundException("nothing") }
+            }
+        }
+        client.get("/bad")
+        client.get("/missing")
+        val (a, b) = collector.spans.toList()
+        assertEquals(400L, status(a))
+        assertEquals(404L, status(b))
+        collector.spans.forEach { assertEquals(StatusCode.UNSET, it.status.statusCode) }
+    }
+
+    @Test
+    fun `an exception StatusPages maps to 500 is an error with its message`() = testApplication {
+        application { statusPages(HttpStatusCode.InternalServerError) }
+        client.get("/gone")
+        val span = collector.spans.single()
+        assertEquals(StatusCode.ERROR, span.status.statusCode)
+        assertEquals("gone", span.status.description)
+        assertEquals(500L, status(span))
+    }
+
+    @Test
+    fun `a handler that suspends does not leave its span on the thread for the next request`() = testApplication {
+        application { setup() }
+        repeat(4) { client.get("/api/users/$it") } // the handler delays, so it resumes on another thread
+        val starts = logs.filter { it.message == "Request received" }.map { it.traceId }
+        assertEquals(4, starts.toSet().size, "every request needs its own trace, got $starts")
+        assertEquals(4, collector.spans.size)
+        collector.spans.forEach { assertTrue(!it.parentSpanContext.isValid) }
+        assertEquals(null, ActiveTraceContext.current())
     }
 }

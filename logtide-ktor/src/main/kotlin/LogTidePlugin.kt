@@ -13,14 +13,19 @@ import dev.logtide.sdk.TraceIdElement
 import dev.logtide.sdk.models.LogTideClientOptions
 import io.ktor.http.content.*
 import io.ktor.server.application.*
+import io.ktor.server.application.hooks.ResponseSent
 import io.ktor.server.request.*
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.Routing
 import io.ktor.util.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.ContinuationInterceptor
 
 /**
  * AttributeKey to access the LogTide client instance
@@ -40,6 +45,36 @@ private val TraceIdAttributeKey = AttributeKey<String>("LogTideTraceId")
 
 private val RequestTraceKey = AttributeKey<RequestTrace>("LogTideRequestTrace")
 private val RequestScopeKey = AttributeKey<Scope>("LogTideRequestScope")
+private val RequestFailureKey = AttributeKey<Throwable>("LogTideRequestFailure")
+/** Same threads and dispatch rules as [delegate], but a different dispatcher instance. */
+private class ForwardingDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+    override fun isDispatchNeeded(context: kotlin.coroutines.CoroutineContext): Boolean =
+        delegate.isDispatchNeeded(context)
+
+    override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) =
+        delegate.dispatch(context, block)
+
+    override fun toString(): String = delegate.toString()
+}
+
+private val RequestFinishedKey = AttributeKey<AtomicBoolean>("LogTideRequestFinished")
+
+/**
+ * Status, exception and end of the server span, once per call. Runs when the
+ * response has been sent, so the status is the final one (StatusPages and the
+ * engine's own error answers included).
+ */
+private fun finishRequestTrace(call: ApplicationCall) {
+    val trace = call.attributes.getOrNull(RequestTraceKey) ?: return
+    val done = call.attributes.getOrNull(RequestFinishedKey) ?: return
+    if (!done.compareAndSet(false, true)) return
+    trace.complete(
+        call.response.status()?.value,
+        call.attributes.getOrNull(RequestFailureKey),
+        escaped = false,
+    )
+    trace.end()
+}
 
 /**
  * Route template of a Ktor route (`/users/{id}`): constant and parameter
@@ -237,6 +272,7 @@ val LogTidePlugin = createApplicationPlugin(
         call.attributes.put(TraceIdAttributeKey, traceId)
         call.attributes.put(RequestTraceKey, trace)
         call.attributes.put(RequestScopeKey, scope)
+        call.attributes.put(RequestFinishedKey, AtomicBoolean(false))
 
         // Set ThreadLocal for backwards compatibility with non-suspend code
         client.setTraceId(traceId)
@@ -276,20 +312,43 @@ val LogTidePlugin = createApplicationPlugin(
         }
         trace?.span?.let { context += it.coroutineContext() }
 
+        // The context elements are thread bound (the span, the scope). Switching to a
+        // forwarding dispatcher makes withContext take the standard dispatched path,
+        // which restores them on every thread; an unchanged dispatcher runs the block
+        // undispatched, where Ktor's own resumption skips the restore and leaves the
+        // span current on a pooled thread.
+        val dispatcher = currentCoroutineContext()[ContinuationInterceptor] as? CoroutineDispatcher
+        if (dispatcher != null && context !== kotlin.coroutines.EmptyCoroutineContext) {
+            context += ForwardingDispatcher(dispatcher)
+        }
+
         try {
             withContext(context) {
                 proceed()
             }
         } catch (e: CancellationException) {
-            // client went away: nothing to record, the span still ends
+            // client went away: not an error, the span ends now
+            call.attributes.put(RequestFinishedKey, AtomicBoolean(true))
+            trace?.end()
             throw e
         } catch (e: Throwable) {
-            trace?.recordException(e)
+            // StatusPages or the engine still answers; the status is known once
+            // that answer is sent, which is when the span ends
+            call.attributes.put(RequestFailureKey, e)
             throw e
-        } finally {
-            call.response.status()?.value?.let { trace?.setStatusCode(it) }
-            trace?.end()
         }
+    }
+
+    // The span ends once the response is sent, with its final status
+    on(ResponseSent) { call -> finishRequestTrace(call) }
+
+    // Safety net: a call that completes normally ends its span here, with its final
+    // status, even if no response event fired. An exception that gets this far is
+    // not ended here: StatusPages or the engine still answers it, and the status
+    // of that answer (ResponseSent above) decides whether the span is an error.
+    application.intercept(ApplicationCallPipeline.Setup) {
+        proceed()
+        finishRequestTrace(call)
     }
 
     val responseHandled = AttributeKey<Boolean>("RespondHandled")
