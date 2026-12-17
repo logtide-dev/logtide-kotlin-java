@@ -40,11 +40,25 @@
 
 ## Installation
 
+Group `io.github.logtide-dev`, current version `0.10.0`. `logtide-core` has the client; add the
+modules you use:
+
+| Artifact          | Contents                                            |
+| ----------------- | --------------------------------------------------- |
+| `logtide-core`    | `LogTideClient`, scopes, `TraceparentInterceptor`   |
+| `logtide-otel`    | OpenTelemetry tracing preset                        |
+| `logtide-spring`  | Spring Boot `LogTideInterceptor`                    |
+| `logtide-ktor`    | Ktor `LogTidePlugin`                                |
+| `logtide-jakarta` | Jakarta Servlet `LogTideFilter`                     |
+| `logtide-logback` | Logback appender                                    |
+
 ### Gradle (Kotlin DSL)
 
 ```kotlin
 dependencies {
-    implementation("io.github.logtide-dev:logtide-sdk-kotlin:0.2.0")
+    implementation("io.github.logtide-dev:logtide-core:0.10.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.10.0")    // tracing preset
+    implementation("io.github.logtide-dev:logtide-spring:0.10.0")  // or -ktor, -jakarta, -logback
 }
 ```
 
@@ -52,7 +66,9 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.logtide-dev:logtide-sdk-kotlin:0.2.0'
+    implementation 'io.github.logtide-dev:logtide-core:0.10.0'
+    implementation 'io.github.logtide-dev:logtide-otel:0.10.0'
+    implementation 'io.github.logtide-dev:logtide-spring:0.10.0'
 }
 ```
 
@@ -61,8 +77,13 @@ dependencies {
 ```xml
 <dependency>
     <groupId>io.github.logtide-dev</groupId>
-    <artifactId>logtide-sdk-kotlin</artifactId>
-    <version>0.2.0</version>
+    <artifactId>logtide-core</artifactId>
+    <version>0.10.0</version>
+</dependency>
+<dependency>
+    <groupId>io.github.logtide-dev</groupId>
+    <artifactId>logtide-otel</artifactId>
+    <version>0.10.0</version>
 </dependency>
 ```
 
@@ -267,6 +288,7 @@ trace and span ids.
 
 - Spring Boot: the route is the matched handler pattern.
 - Ktor: the route is the matched route (`/api/users/{id}`).
+- Spring async requests (`Callable`, `DeferredResult`, suspend controllers) and Jakarta `startAsync` requests are one span, ended when the async work completes.
 - Jakarta filter: the span is named `{METHOD}`, plus the Spring handler pattern when Spring MVC matched one.
 
 Without the preset these integrations read the inbound `traceparent` and tag the logs with its trace
@@ -420,7 +442,7 @@ LogTide provides ready-to-use middleware for popular frameworks.
 Automatically log HTTP requests and responses in Ktor applications.
 
 ```kotlin
-import dev.logtide.sdk.middleware.LogTidePlugin
+import dev.logtide.sdk.ktor.LogTidePlugin
 import io.ktor.server.application.*
 
 fun Application.module() {
@@ -491,7 +513,7 @@ fun Application.module() {
 You can access the LogTide client directly in your routes for custom logging:
 
 ```kotlin
-import dev.logtide.sdk.middleware.LogTideClientKey
+import dev.logtide.sdk.ktor.LogTideClientKey
 
 routing {
     get("/api/custom") {
@@ -516,7 +538,7 @@ Automatically log HTTP requests and responses in Spring Boot applications.
 
 ```kotlin
 import dev.logtide.sdk.LogTideClient
-import dev.logtide.sdk.middleware.LogTideInterceptor
+import dev.logtide.sdk.spring.LogTideInterceptor
 import dev.logtide.sdk.models.LogTideClientOptions
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -557,7 +579,7 @@ Automatically log HTTP requests and responses in Jakarta Servlet applications (T
 
 ```kotlin
 import dev.logtide.sdk.LogTideClient
-import dev.logtide.sdk.middleware.LogTideFilter
+import dev.logtide.sdk.jakarta.LogTideFilter
 import dev.logtide.sdk.models.LogTideClientOptions
 
 // Create client
@@ -585,7 +607,7 @@ servletContext.addFilter("logTide", filter)
 ```xml
 <filter>
     <filter-name>LogTideFilter</filter-name>
-    <filter-class>dev.logtide.sdk.middleware.LogTideFilter</filter-class>
+    <filter-class>dev.logtide.sdk.jakarta.LogTideFilter</filter-class>
 </filter>
 <filter-mapping>
     <filter-name>LogTideFilter</filter-name>

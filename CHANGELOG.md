@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Spring interceptor and the Jakarta filter skip error dispatches (`/error`), which belong to the request that failed. Before they logged a second, unrelated request
 - `TraceparentInterceptor` sends the real sampled flag (it always sent `01`) and forwards `tracestate`. Without a span, the flag and `tracestate` of the inbound request are used
 - The Ktor span is ended by the call pipeline interceptor, which is now always installed. `useDefaultInterceptor = false` still disables the scope and trace id propagation
-- README documents the preset and the integrations, and no longer uses made up trace ids or `X-Trace-ID`
+- Async requests are handled as one request: the Spring interceptor implements `AsyncHandlerInterceptor` and the Jakarta filter checks `isAsyncStarted`. The span, scope and trace id are detached from the first thread when concurrent handling starts, so the next request on that pooled thread gets its own trace; the async dispatch re-attaches the same ones (no second span or "Request started" log) and the request is finished once with the full duration
+- README documents the preset and the integrations, lists the real artifact ids at 0.10.0, and no longer uses made up trace ids or `X-Trace-ID`
 
 ## [0.9.8] - 2026-06-11
 
