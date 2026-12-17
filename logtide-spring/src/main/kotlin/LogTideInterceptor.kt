@@ -2,6 +2,7 @@
 
 package dev.logtide.sdk.spring
 
+import dev.logtide.sdk.HttpFailures
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.RequestTrace
 import dev.logtide.sdk.RequestTracing
@@ -228,12 +229,12 @@ class LogTideInterceptor(
         val trace = inflight?.trace
         val path = request.requestURI
 
-        // An exception that escaped, or one an exception resolver turned into a 5xx
-        val failure = ex
-            ?: (request.getAttribute(DispatcherServlet.EXCEPTION_ATTRIBUTE) as? Throwable)
-                ?.takeIf { response.status >= 500 }
-        if (failure != null) trace?.recordException(failure)
-        trace?.setStatusCode(response.status)
+        // The final status decides whether the span is an error. An exception that
+        // escaped gets its status from the container (response.status may still be
+        // 200), one an exception resolver handled already has it on the response.
+        val resolved = request.getAttribute(DispatcherServlet.EXCEPTION_ATTRIBUTE) as? Throwable
+        trace?.complete(response.status, ex ?: resolved, escaped = ex != null)
+        val status = HttpFailures.finalStatus(response.status, ex, escaped = true) ?: response.status
 
         val startTime = request.getAttribute(START_TIME_ATTR) as? Long
         val duration = startTime?.let { System.currentTimeMillis() - it }

@@ -230,4 +230,44 @@ class LogTideFilterTracingTest {
         assertEquals(1, logs.count { it.message == "Request started" })
         dispatcher = DispatcherType.REQUEST
     }
+
+    // ---- the final status decides ----
+
+    class ClientAbortException : java.io.IOException("Broken pipe")
+
+    private fun status(span: io.opentelemetry.sdk.trace.data.SpanData) =
+        span.attributes.get(AttributeKey.longKey("http.status_code"))
+
+    @Test
+    fun `an exception that the container answers with a 4xx is not an error`() {
+        assertFailsWith<IllegalStateException> {
+            filter.doFilter(request(), response(status = 404), FilterChain { _, _ -> throw IllegalStateException("gone") })
+        }
+        val span = collector.spans.single()
+        assertEquals(StatusCode.UNSET, span.status.statusCode)
+        assertEquals(404L, status(span))
+        assertEquals(1, span.events.count { it.name == "exception" })
+    }
+
+    @Test
+    fun `an escaped error with no status yet is a 500 error`() {
+        assertFailsWith<IllegalStateException> {
+            filter.doFilter(request(), response(status = 200), FilterChain { _, _ -> throw IllegalStateException("kaput") })
+        }
+        val span = collector.spans.single()
+        assertEquals(StatusCode.ERROR, span.status.statusCode)
+        assertEquals("kaput", span.status.description)
+        assertEquals(500L, status(span))
+    }
+
+    @Test
+    fun `a client that goes away is not an error`() {
+        assertFailsWith<ClientAbortException> {
+            filter.doFilter(request(), response(status = 200), FilterChain { _, _ -> throw ClientAbortException() })
+        }
+        val span = collector.spans.single()
+        assertEquals(StatusCode.UNSET, span.status.statusCode)
+        assertEquals(null, status(span))
+        assertEquals(1, span.events.count { it.name == "exception" })
+    }
 }

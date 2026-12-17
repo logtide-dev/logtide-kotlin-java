@@ -2,6 +2,7 @@
 
 package dev.logtide.sdk.jakarta
 
+import dev.logtide.sdk.HttpFailures
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.RequestTrace
 import dev.logtide.sdk.RequestTracing
@@ -245,12 +246,14 @@ class LogTideFilter(
         val trace = inflight.trace
         val path = request.requestURI
 
-        if (exception != null) trace.recordException(exception)
         trace.setRoute(
             (request.getAttribute(SPRING_BEST_MATCHING_PATTERN) as? String)
                 ?.takeIf { it.isNotBlank() && it != "/**" }
         )
-        trace.setStatusCode(response.status)
+        // The final status decides whether the span is an error; an escaped
+        // exception gets its status from the container (still 200 here)
+        trace.complete(response.status, exception, escaped = exception != null)
+        val status = HttpFailures.finalStatus(response.status, exception, escaped = true) ?: response.status
         val duration = System.currentTimeMillis() - inflight.startTime
 
         // bound to the request thread already, or bind just for the log call
@@ -265,7 +268,7 @@ class LogTideFilter(
                         mapOf(
                             "method" to request.method,
                             "path" to path,
-                            "status" to response.status,
+                            "status" to status,
                             "duration" to duration,
                             "error" to mapOf(
                                 "name" to exception::class.simpleName,

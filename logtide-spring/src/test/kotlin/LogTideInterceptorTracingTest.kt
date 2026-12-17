@@ -170,7 +170,68 @@ class LogTideInterceptorTracingTest {
         interceptor.afterCompletion(request, response, Any(), null)
         val span = collector.spans.single()
         assertEquals(StatusCode.UNSET, span.status.statusCode)
-        assertTrue(span.events.none { it.name == "exception" })
+        assertEquals(1, span.events.count { it.name == "exception" })
+    }
+
+    // ---- the final status decides ----
+
+    @org.springframework.web.bind.annotation.ResponseStatus(org.springframework.http.HttpStatus.NOT_FOUND)
+    class MissingThing : RuntimeException("missing thing")
+
+    class ClientAbortException : java.io.IOException("Broken pipe")
+
+    // same simple name as Spring 6.1's class, which is not on the 6.1.1 test classpath
+    class AsyncRequestNotUsableException : java.io.IOException("ServletOutputStream failed to write")
+
+    private fun escaped(error: Exception, status: Int = 200) {
+        val request = asyncRequest()
+        val response = MockHttpServletResponse()
+        interceptor.preHandle(request, response, Any())
+        response.status = status
+        interceptor.afterCompletion(request, response, Any(), error)
+    }
+
+    private fun statusCode(span: io.opentelemetry.sdk.trace.data.SpanData) =
+        span.attributes.get(io.opentelemetry.api.common.AttributeKey.longKey("http.status_code"))
+
+    @Test
+    fun `an escaped ResponseStatusException is its own 4xx and not an error`() {
+        escaped(org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND, "no"))
+        val span = collector.spans.single()
+        assertEquals(StatusCode.UNSET, span.status.statusCode)
+        assertEquals(404L, statusCode(span))
+        assertEquals(1, span.events.count { it.name == "exception" })
+    }
+
+    @Test
+    fun `an escaped ErrorResponse and ResponseStatus annotation map to their status`() {
+        escaped(org.springframework.web.ErrorResponseException(org.springframework.http.HttpStatus.BAD_REQUEST))
+        escaped(MissingThing())
+        val (a, b) = collector.spans.toList()
+        assertEquals(400L, statusCode(a))
+        assertEquals(404L, statusCode(b))
+        assertEquals(StatusCode.UNSET, a.status.statusCode)
+        assertEquals(StatusCode.UNSET, b.status.statusCode)
+    }
+
+    @Test
+    fun `an escaped error with no mapping stays an error`() {
+        escaped(IllegalStateException("kaput"))
+        val span = collector.spans.single()
+        assertEquals(StatusCode.ERROR, span.status.statusCode)
+        assertEquals("kaput", span.status.description)
+        assertEquals(500L, statusCode(span))
+    }
+
+    @Test
+    fun `a client that goes away is not an error`() {
+        escaped(ClientAbortException())
+        escaped(AsyncRequestNotUsableException())
+        collector.spans.forEach {
+            assertEquals(StatusCode.UNSET, it.status.statusCode)
+            assertEquals(null, statusCode(it))
+        }
+        assertEquals(2, collector.spans.size)
     }
 
     @Test
