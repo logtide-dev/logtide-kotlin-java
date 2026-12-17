@@ -7,13 +7,16 @@ import dev.logtide.sdk.RequestTrace
 import dev.logtide.sdk.RequestTracing
 import dev.logtide.sdk.Scope
 import dev.logtide.sdk.ScopeContext
+import jakarta.servlet.AsyncEvent
+import jakarta.servlet.AsyncListener
 import jakarta.servlet.DispatcherType
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
 import org.springframework.web.servlet.DispatcherServlet
-import org.springframework.web.servlet.HandlerInterceptor
 import org.springframework.web.servlet.HandlerMapping
+import org.springframework.web.servlet.AsyncHandlerInterceptor
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Spring Boot HandlerInterceptor for automatic HTTP request/response logging
@@ -22,6 +25,12 @@ import org.springframework.web.servlet.HandlerMapping
  * a SERVER span named `{METHOD} {route pattern}` (just `{METHOD}` when no
  * handler matched) unless a span is already active, and request logs carry its
  * trace and span ids.
+ *
+ * Async requests (suspend controllers, `Callable`, `DeferredResult`,
+ * `WebAsyncTask`) are one request: the span and scope are detached from the
+ * first thread when concurrent handling starts, re-attached on the async
+ * dispatch (no second span, no second "Request started" log) and ended once,
+ * in `afterCompletion`. An `AsyncListener` ends it if no dispatch follows.
  *
  * Example usage:
  * ```kotlin
@@ -44,7 +53,7 @@ class LogTideInterceptor(
     private val logErrors: Boolean = true,
     private val skipHealthCheck: Boolean = true,
     private val skipPaths: Set<String> = emptySet()
-) : HandlerInterceptor {
+) : AsyncHandlerInterceptor {
     private val logger = LoggerFactory.getLogger(this::class.java)
 
     init {
@@ -62,8 +71,22 @@ class LogTideInterceptor(
 
     companion object {
         private const val START_TIME_ATTR = "logtide.startTime"
-        private const val PREVIOUS_SCOPE_ATTR = "logtide.previousScope"
-        private const val TRACE_ATTR = "logtide.trace"
+        private const val INFLIGHT_ATTR = "logtide.inflight"
+    }
+
+    /** State of one request, kept as a request attribute across async dispatches. */
+    private class Inflight(
+        val trace: RequestTrace,
+        val scope: Scope,
+    ) {
+        val finished = AtomicBoolean(false)
+
+        /** Scope that was current on the thread before this request activated its own. */
+        var previous: Scope? = null
+
+        /** Whether the trace, scope and trace id are currently bound to a thread. */
+        @Volatile
+        var bound = false
     }
 
     override fun preHandle(
@@ -79,6 +102,15 @@ class LogTideInterceptor(
             return true
         }
 
+        // Async dispatch of a request we already started: same trace and scope,
+        // no second span and no second "Request started" log.
+        if (request.dispatcherType == DispatcherType.ASYNC) {
+            (request.getAttribute(INFLIGHT_ATTR) as? Inflight)?.let {
+                attach(it)
+                return true
+            }
+        }
+
         // Per-request scope isolation: push a clone, restored in afterCompletion.
         // The trace comes from the active span, a new SERVER span (preset
         // configured) or the inbound traceparent -> legacy X-Trace-ID -> generated.
@@ -89,11 +121,9 @@ class LogTideInterceptor(
             scope,
             { request.getHeader(it) },
         )
-        client.setTraceId(trace.traceId)
-        val previous = ScopeContext.activate(scope)
-        request.setAttribute(PREVIOUS_SCOPE_ATTR, PreviousScope(previous))
-        request.setAttribute(TRACE_ATTR, trace)
-        trace.activate()
+        val inflight = Inflight(trace, scope)
+        request.setAttribute(INFLIGHT_ATTR, inflight)
+        attach(inflight)
         trace.setRoute(routeOf(request))
 
         // Store start time
@@ -116,6 +146,59 @@ class LogTideInterceptor(
         return true
     }
 
+    /** Bind the request's trace, scope and trace id to the current thread. */
+    private fun attach(inflight: Inflight) {
+        client.setTraceId(inflight.trace.traceId)
+        inflight.previous = ScopeContext.activate(inflight.scope)
+        inflight.trace.activate()
+        inflight.bound = true
+    }
+
+    /** Unbind everything thread-bound without ending the span. */
+    private fun detach(inflight: Inflight) {
+        if (!inflight.bound) return
+        inflight.bound = false
+        inflight.trace.deactivate()
+        client.setTraceId(null)
+        ScopeContext.restore(inflight.previous)
+        inflight.previous = null
+    }
+
+    /** The handler returned but the request continues on another thread. */
+    override fun afterConcurrentHandlingStarted(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        handler: Any
+    ) {
+        val inflight = request.getAttribute(INFLIGHT_ATTR) as? Inflight ?: return
+        detach(inflight)
+        if (request.isAsyncStarted) {
+            try {
+                request.asyncContext.addListener(object : AsyncListener {
+                    // Spring turns a timeout or an error into an async dispatch, so
+                    // afterCompletion normally ends the request. onComplete is the
+                    // safety net when no dispatch happens (for example the client
+                    // went away): it finishes the request exactly once.
+                    override fun onComplete(event: AsyncEvent) {
+                        val res = event.suppliedResponse as? HttpServletResponse ?: response
+                        finish(request, res, null, inflight)
+                    }
+
+                    override fun onTimeout(event: AsyncEvent) {}
+
+                    override fun onError(event: AsyncEvent) {
+                        if (!inflight.finished.get()) event.throwable?.let { inflight.trace.recordException(it) }
+                    }
+
+                    // a new async cycle registers its own listener
+                    override fun onStartAsync(event: AsyncEvent) {}
+                })
+            } catch (_: IllegalStateException) {
+                // async context already completed: afterCompletion will finish
+            }
+        }
+    }
+
     override fun afterCompletion(
         request: HttpServletRequest,
         response: HttpServletResponse,
@@ -128,7 +211,23 @@ class LogTideInterceptor(
             return
         }
 
-        val trace = request.getAttribute(TRACE_ATTR) as? RequestTrace
+        val inflight = request.getAttribute(INFLIGHT_ATTR) as? Inflight
+        finish(request, response, ex, inflight)
+        inflight?.let { detach(it) }
+        client.setTraceId(null)
+    }
+
+    /** Status, response log and span end, exactly once per request, on any thread. */
+    private fun finish(
+        request: HttpServletRequest,
+        response: HttpServletResponse,
+        ex: Exception?,
+        inflight: Inflight?,
+    ) {
+        if (inflight != null && !inflight.finished.compareAndSet(false, true)) return
+        val trace = inflight?.trace
+        val path = request.requestURI
+
         // An exception that escaped, or one an exception resolver turned into a 5xx
         val failure = ex
             ?: (request.getAttribute(DispatcherServlet.EXCEPTION_ATTRIBUTE) as? Throwable)
@@ -139,48 +238,52 @@ class LogTideInterceptor(
         val startTime = request.getAttribute(START_TIME_ATTR) as? Long
         val duration = startTime?.let { System.currentTimeMillis() - it }
 
-        // Log error if exception occurred
-        if (ex != null && logErrors) {
-            client.error(
-                serviceName,
-                "Request failed",
-                mapOf(
-                    "method" to request.method,
-                    "path" to path,
-                    "status" to response.status,
-                    "duration" to (duration ?: 0L) as Any,
-                    "error" to mapOf(
-                        "name" to ex::class.simpleName,
-                        "message" to ex.message
+        // The scope and span are bound already on the request thread; on any other
+        // thread (async listener) bind them just for the log call.
+        val rebind = inflight != null && !inflight.bound
+        val outer = if (rebind) ScopeContext.activate(inflight!!.scope) else null
+        try {
+            inSpan(trace) {
+                // Log error if exception occurred
+                if (ex != null && logErrors) {
+                    client.error(
+                        serviceName,
+                        "Request failed",
+                        mapOf(
+                            "method" to request.method,
+                            "path" to path,
+                            "status" to response.status,
+                            "duration" to duration,
+                            "error" to mapOf(
+                                "name" to ex::class.simpleName,
+                                "message" to ex.message
+                            )
+                        )
                     )
-                )
-            )
-        } else if (logResponses) {
-            // Log successful response
-            client.info(
-                serviceName,
-                "Request completed",
-                mapOf(
-                    "method" to request.method,
-                    "path" to path,
-                    "status" to response.status,
-                    "duration" to (duration ?: 0L) as Any
-                )
-            )
+                } else if (logResponses) {
+                    // Log successful response
+                    client.info(
+                        serviceName,
+                        "Request completed",
+                        mapOf(
+                            "method" to request.method,
+                            "path" to path,
+                            "status" to response.status,
+                            "duration" to (duration ?: 0L) as Any
+                        )
+                    )
+                }
+            }
+        } finally {
+            if (rebind) ScopeContext.restore(outer)
         }
 
-        // End the server span, clear trace ID context and restore the outer scope
         trace?.end()
-        request.removeAttribute(TRACE_ATTR)
-        client.setTraceId(null)
-        (request.getAttribute(PREVIOUS_SCOPE_ATTR) as? PreviousScope)?.let {
-            ScopeContext.restore(it.scope)
-            request.removeAttribute(PREVIOUS_SCOPE_ATTR)
-        }
     }
 
-    /** Wrapper so a null previous scope can travel through request attributes. */
-    private class PreviousScope(val scope: Scope?)
+    private fun inSpan(trace: RequestTrace?, block: () -> Unit) {
+        if (trace != null) trace.withSpan(block) else block()
+    }
 
     /** Matched handler pattern, e.g. `/users/{id}`; null when none (or the catch-all). */
     private fun routeOf(request: HttpServletRequest): String? {

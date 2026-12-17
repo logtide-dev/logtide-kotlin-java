@@ -180,4 +180,105 @@ class LogTideInterceptorTracingTest {
         assertTrue(collector.spans.isEmpty())
         logs.forEach { assertEquals("4bf92f3577b34da6a3ce929d0e0e4736", it.traceId) }
     }
+
+    // ---- async requests: suspend controllers, Callable, DeferredResult, WebAsyncTask ----
+
+    private fun asyncRequest(path: String = "/users/7"): MockHttpServletRequest {
+        val request = MockHttpServletRequest("GET", path)
+        request.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/users/{id}")
+        return request
+    }
+
+    @Test
+    fun `an async request is one span and leaves nothing bound to the first thread`() {
+        val request = asyncRequest()
+        val response = MockHttpServletResponse()
+        val start = System.currentTimeMillis()
+
+        interceptor.preHandle(request, response, Any())
+        request.isAsyncSupported = true
+        request.startAsync()
+        interceptor.afterConcurrentHandlingStarted(request, response, Any())
+
+        // the pooled thread is clean again: nothing current, no scope, no client trace id
+        assertEquals(null, ActiveTraceContext.current())
+        assertEquals(null, ScopeContext.current().traceContext().first)
+        assertEquals(null, client.getTraceId())
+        assertTrue(collector.spans.isEmpty(), "the span must not end before the async work does")
+
+        // async work finishes later, on a worker thread
+        Thread.sleep(60)
+        var inside: Pair<String, String>? = null
+        val worker = Thread {
+            // the real container redispatches the same request object
+            request.dispatcherType = DispatcherType.ASYNC
+            interceptor.preHandle(request, response, Any())
+            inside = ActiveTraceContext.current()
+            response.status = 201
+            interceptor.afterCompletion(request, response, Any(), null)
+            assertEquals(null, ActiveTraceContext.current())
+        }
+        worker.start()
+        worker.join()
+
+        val span = collector.spans.single()
+        assertEquals("GET /users/{id}", span.name)
+        assertEquals(span.traceId, inside!!.first)
+        assertEquals(span.spanId, inside!!.second)
+        assertEquals(201L, span.attributes.get(io.opentelemetry.api.common.AttributeKey.longKey("http.status_code")))
+        assertTrue(
+            span.endEpochNanos - span.startEpochNanos >= 55_000_000L,
+            "duration must cover the async work, got ${(span.endEpochNanos - span.startEpochNanos) / 1_000_000} ms",
+        )
+        assertTrue(System.currentTimeMillis() - start >= 55)
+        assertEquals(1, logs.count { it.message == "Request started" })
+        assertEquals(1, logs.count { it.message == "Request completed" })
+        logs.forEach { assertEquals(span.traceId, it.traceId) }
+        assertEquals(null, ScopeContext.current().traceContext().first)
+    }
+
+    @Test
+    fun `on a single thread the next request gets its own trace after an async one`() {
+        val first = asyncRequest()
+        val response = MockHttpServletResponse()
+        interceptor.preHandle(first, response, Any())
+        first.isAsyncSupported = true
+        first.startAsync()
+        interceptor.afterConcurrentHandlingStarted(first, response, Any())
+
+        // same thread, next request, no traceparent
+        handle(path = "/users/8")
+        val second = collector.spans.single()
+        assertTrue(!second.parentSpanContext.isValid, "the next request must not join the async trace")
+
+        first.dispatcherType = DispatcherType.ASYNC
+        interceptor.preHandle(first, response, Any())
+        interceptor.afterCompletion(first, response, Any(), null)
+        val spans = collector.spans.toList()
+        assertEquals(2, spans.size)
+        assertTrue(spans[0].traceId != spans[1].traceId)
+    }
+
+    @Test
+    fun `an async request that completes without a dispatch is still ended once`() {
+        val request = asyncRequest()
+        val response = MockHttpServletResponse()
+        interceptor.preHandle(request, response, Any())
+        request.isAsyncSupported = true
+        val context = request.startAsync()
+        interceptor.afterConcurrentHandlingStarted(request, response, Any())
+
+        response.status = 503
+        val event = jakarta.servlet.AsyncEvent(context, request, response)
+        val listeners = (context as org.springframework.mock.web.MockAsyncContext).listeners
+        assertEquals(1, listeners.size)
+        listeners.forEach { it.onComplete(event) }
+        listeners.forEach { it.onComplete(event) }
+
+        val span = collector.spans.single()
+        assertEquals(StatusCode.ERROR, span.status.statusCode)
+        assertEquals(1, logs.count { it.message == "Request completed" })
+        assertEquals(null, ActiveTraceContext.current())
+        assertEquals(null, ScopeContext.current().traceContext().first)
+    }
 }

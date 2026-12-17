@@ -9,6 +9,9 @@ import io.mockk.mockk
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind
 import io.opentelemetry.api.trace.StatusCode
+import jakarta.servlet.AsyncContext
+import jakarta.servlet.AsyncEvent
+import jakarta.servlet.AsyncListener
 import jakarta.servlet.DispatcherType
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
@@ -52,17 +55,34 @@ class LogTideFilterTracingTest {
         client.setTraceId(null)
     }
 
+    private var dispatcher = DispatcherType.REQUEST
+    private val listeners = mutableListOf<AsyncListener>()
+
     private fun request(
         headers: Map<String, String> = emptyMap(),
         attributes: Map<String, Any> = emptyMap(),
+        async: Boolean = false,
     ): HttpServletRequest {
         val request = mockk<HttpServletRequest>(relaxed = true)
+        val attrs = attributes.toMutableMap()
         every { request.method } returns "GET"
         every { request.requestURI } returns "/users/7"
-        every { request.dispatcherType } returns DispatcherType.REQUEST
+        every { request.dispatcherType } answers { dispatcher }
         every { request.getHeader(any()) } answers { headers[firstArg<String>().lowercase()] }
-        every { request.getAttribute(any()) } answers { attributes[firstArg()] }
+        every { request.getAttribute(any()) } answers { attrs[firstArg()] }
+        every { request.setAttribute(any(), any()) } answers { attrs[firstArg()] = secondArg() }
+        if (async) {
+            val context = mockk<AsyncContext>(relaxed = true)
+            every { context.addListener(any()) } answers { listeners.add(firstArg()) }
+            every { request.isAsyncStarted } returns true
+            every { request.asyncContext } returns context
+        }
         return request
+    }
+
+    private fun complete(request: HttpServletRequest, response: HttpServletResponse) {
+        val event = AsyncEvent(request.asyncContext, request, response)
+        listeners.toList().forEach { it.onComplete(event) }
     }
 
     private fun response(status: Int = 200): HttpServletResponse {
@@ -126,5 +146,88 @@ class LogTideFilterTracingTest {
         filter.doFilter(request(), response(), FilterChain { _, _ -> inside = ActiveTraceContext.current() })
         assertEquals(collector.spans.single().traceId, inside!!.first)
         assertEquals(null, ActiveTraceContext.current())
+    }
+
+    // ---- async requests ----
+
+    @Test
+    fun `an async request is one span with the full duration and nothing left on the thread`() {
+        val request = request(async = true)
+        val response = response()
+        filter.doFilter(request, response, FilterChain { _, _ -> })
+
+        assertEquals(null, ActiveTraceContext.current())
+        assertEquals(null, client.getTraceId())
+        assertTrue(collector.spans.isEmpty(), "the span must stay open while the async work runs")
+        assertEquals(1, listeners.size)
+
+        Thread.sleep(60)
+        every { response.status } returns 202
+        var onWorker: Throwable? = null
+        Thread { try { complete(request, response); complete(request, response) } catch (e: Throwable) { onWorker = e } }
+            .also { it.start(); it.join() }
+        assertEquals(null, onWorker)
+
+        val span = collector.spans.single()
+        assertEquals(202L, span.attributes.get(AttributeKey.longKey("http.status_code")))
+        assertTrue(
+            span.endEpochNanos - span.startEpochNanos >= 55_000_000L,
+            "duration must cover the async work, got ${(span.endEpochNanos - span.startEpochNanos) / 1_000_000} ms",
+        )
+        assertEquals(1, logs.count { it.message == "Request started" })
+        assertEquals(1, logs.count { it.message == "Request completed" })
+        logs.forEach { assertEquals(span.traceId, it.traceId) }
+    }
+
+    @Test
+    fun `on a single thread the next request gets its own trace after an async one`() {
+        val asyncRequest = request(async = true)
+        val asyncResponse = response()
+        filter.doFilter(asyncRequest, asyncResponse, FilterChain { _, _ -> })
+
+        var seen: Pair<String, String>? = null
+        filter.doFilter(request(), response(), FilterChain { _, _ -> seen = ActiveTraceContext.current() })
+        complete(asyncRequest, asyncResponse)
+
+        val (second, first) = collector.spans.toList()
+        assertTrue(!second.parentSpanContext.isValid)
+        assertTrue(first.traceId != second.traceId)
+        assertEquals(second.traceId, seen!!.first)
+    }
+
+    @Test
+    fun `an async error and timeout are recorded and the span ends once`() {
+        val request = request(async = true)
+        val response = response(status = 500)
+        filter.doFilter(request, response, FilterChain { _, _ -> })
+        val event = AsyncEvent(request.asyncContext, request, response, java.util.concurrent.TimeoutException("slow"))
+        listeners.forEach { it.onTimeout(event) }
+        complete(request, response)
+        complete(request, response)
+
+        val span = collector.spans.single()
+        assertEquals(StatusCode.ERROR, span.status.statusCode)
+        assertEquals("slow", span.events.single { it.name == "exception" }.attributes.get(AttributeKey.stringKey("exception.message")))
+        assertEquals(1, logs.count { it.message == "Request failed" })
+    }
+
+    @Test
+    fun `an async redispatch reuses the span and logs nothing twice`() {
+        val request = request(async = true)
+        val response = response()
+        filter.doFilter(request, response, FilterChain { _, _ -> })
+
+        dispatcher = DispatcherType.ASYNC
+        var inside: Pair<String, String>? = null
+        filter.doFilter(request, response, FilterChain { _, _ -> inside = ActiveTraceContext.current() })
+        assertEquals(null, ActiveTraceContext.current())
+        assertTrue(collector.spans.isEmpty())
+        complete(request, response)
+
+        val span = collector.spans.single()
+        assertEquals(span.traceId, inside!!.first)
+        assertEquals(span.spanId, inside!!.second)
+        assertEquals(1, logs.count { it.message == "Request started" })
+        dispatcher = DispatcherType.REQUEST
     }
 }

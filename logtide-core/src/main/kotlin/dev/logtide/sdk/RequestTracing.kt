@@ -26,6 +26,16 @@ class RequestTrace internal constructor(
         return this
     }
 
+    /**
+     * Undo [activate] on this thread without ending the span, so a request
+     * that continues on another thread (async servlet) does not leave its span
+     * current on a pooled thread. Call it on the thread that activated.
+     */
+    fun deactivate() {
+        safe { activation?.close() }
+        activation = null
+    }
+
     /** Run [block] with the server span current on this thread. */
     fun <T> withSpan(block: () -> T): T {
         val handle = if (span != null && activation == null) safe { span.activate() } else null
