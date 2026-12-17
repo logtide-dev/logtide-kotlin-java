@@ -4,9 +4,8 @@ import okhttp3.Interceptor
 import okhttp3.Response
 
 /**
- * OkHttp interceptor that injects the W3C `traceparent` header on outbound
- * requests, propagating the current trace context to downstream services
- * (spec 005 §2, conformance C25):
+ * OkHttp interceptor that propagates the W3C `traceparent` (and `tracestate`)
+ * header on outbound requests to downstream services:
  *
  * ```kotlin
  * val httpClient = OkHttpClient.Builder()
@@ -14,10 +13,12 @@ import okhttp3.Response
  *     .build()
  * ```
  *
- * Source order: active OTel span (when `logtide-otel` is configured), then
- * the current scope's trace context (a scope without a span id gets a fresh
- * one). Requests with no active trace context, or with a `traceparent`
- * header already set, pass through untouched.
+ * With the OpenTelemetry preset (`logtide-otel`) configured, each call gets a
+ * CLIENT span (a child of the active span) and the header carries that span's
+ * id with its real sampled flag. Without the preset the header comes from the
+ * active span, then the current scope's trace context (a scope without a span
+ * id gets a fresh one). Requests with no trace context, or with a
+ * `traceparent` header already set, pass through untouched.
  */
 class TraceparentInterceptor : Interceptor {
 
@@ -27,18 +28,40 @@ class TraceparentInterceptor : Interceptor {
             return chain.proceed(request)
         }
 
+        startClientSpan(request)?.let { span ->
+            val builder = request.newBuilder()
+                .header(TraceContext.TRACEPARENT_HEADER, span.traceparent)
+            span.traceState?.let { builder.header(TRACESTATE_HEADER, it) }
+            val response = try {
+                chain.proceed(builder.build())
+            } catch (e: Exception) {
+                runCatching { span.recordException(e) }
+                runCatching { span.end() }
+                throw e
+            }
+            runCatching { span.setStatusCode(response.code) }
+            runCatching { span.end() }
+            return response
+        }
+
         var traceId: String?
         var spanId: String?
-        val active = ActiveTraceContext.current()
+        var sampled = true
+        var traceState: String? = null
+        val active = ActiveTraceContext.details()
         if (active != null) {
-            traceId = active.first
-            spanId = active.second
+            traceId = active.traceId
+            spanId = active.spanId
+            sampled = active.sampled
+            traceState = active.traceState
         } else {
             val scope = ScopeContext.threadLocalScope.get()
                 ?: return chain.proceed(request)
             val (scopeTraceId, scopeSpanId) = scope.traceContext()
             traceId = scopeTraceId
             spanId = scopeSpanId
+            sampled = scope.traceSampled() ?: true
+            traceState = scope.traceState()
         }
 
         if (traceId == null) {
@@ -49,13 +72,35 @@ class TraceparentInterceptor : Interceptor {
             spanId = TraceContext.generateSpanId()
         }
 
-        return chain.proceed(
-            request.newBuilder()
-                .header(
-                    TraceContext.TRACEPARENT_HEADER,
-                    TraceContext.formatTraceparent(traceId, spanId),
-                )
-                .build()
-        )
+        val builder = request.newBuilder()
+            .header(
+                TraceContext.TRACEPARENT_HEADER,
+                TraceContext.formatTraceparent(traceId, spanId, sampled),
+            )
+        if (!traceState.isNullOrBlank() && request.header(TRACESTATE_HEADER) == null) {
+            builder.header(TRACESTATE_HEADER, traceState)
+        }
+        return chain.proceed(builder.build())
+    }
+
+    /**
+     * A CLIENT span when the preset is configured and the call belongs to a
+     * trace: an active span exists, or no scope trace context does.
+     */
+    private fun startClientSpan(request: okhttp3.Request): ClientSpan? {
+        val starter = ActiveTraceContext.clientSpanStarter ?: return null
+        if (ActiveTraceContext.details() == null) {
+            val scopeTrace = ScopeContext.threadLocalScope.get()?.traceContext()?.first
+            if (scopeTrace != null) return null
+        }
+        return try {
+            starter(request.method, request.url.toString())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private companion object {
+        const val TRACESTATE_HEADER = "tracestate"
     }
 }
