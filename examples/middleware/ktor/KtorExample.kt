@@ -105,7 +105,7 @@ fun main() {
                 // Use the client with trace ID for distributed tracing
                 val client = call.application.attributes[LogTideClientKey]
 
-                client.withTraceId("trace-${System.currentTimeMillis()}") {
+                client.withNewTraceId {
                     client.info("trace-service", "Starting traced operation")
                     Thread.sleep(50)
                     client.info("trace-service", "Operation step 1 completed")

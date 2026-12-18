@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-17
+
+### Added
+
+- **`LogTideOpenTelemetry.createSdk`**: same configuration as `create`, returns an `OpenTelemetrySdk` registered as the global OpenTelemetry with the W3C trace context and baggage propagators, so instrumentation libraries pick it up. `registerGlobal = false` skips the registration. `create` is unchanged and still returns a bare `SdkTracerProvider`
+- `LogTideOpenTelemetry.install(provider)` wires a provider you built yourself (log correlation and the span hooks below)
+- **Server spans in the Spring, Ktor and Jakarta integrations**: with the preset configured and no active span, each request opens a `SERVER` span named `{METHOD} {route template}` (Spring handler pattern, Ktor route), just `{METHOD}` when no route is known. It carries `http.method`, `http.target`, `http.route` and `http.status_code`, continues an inbound `traceparent` and `tracestate`, records exceptions (`exception` event, status ERROR) and marks 5xx as ERROR. Request logs carry its trace and span ids
+- **`TraceparentInterceptor` opens a `CLIENT` span** per call when the preset is configured, and sends its `traceparent` with the real sampled flag plus `tracestate`
+- `LogTideSampler`: parent-based sampler. The rate applies to roots only and is decided by trace id (keep when the last 56 bits are at or above `ceil((1 - rate) * 2^56)`); a kept root with a rate below 1.0 carries `tracestate: ot=th:<threshold>` so LogTide can scale counts, and children keep it
+- Core stays free of OpenTelemetry: `ActiveTraceContext` gained `detailsProvider`, `serverSpanStarter` and `clientSpanStarter` hooks, plus the `ActiveSpan`, `ServerSpan` and `ClientSpan` types and `RequestTracing`
+- `Scope.setTraceContext(traceId, spanId, sampled, traceState)`, `Scope.traceSampled()` and `Scope.traceState()`
+- `SDK_NAME` and `SDK_VERSION` are public. Spans use the instrumentation scope `logtide-kotlin` with the SDK version
+
+### Changed
+
+- `LogTideOpenTelemetry.create` samples with `LogTideSampler` instead of the ratio sampler. Which traces are kept for a given rate can differ from 0.9
+- With the preset configured, the web integrations no longer generate their own trace id: request logs carry the trace and span id of the server span. The legacy `X-Trace-ID` header is only read without the preset
+- The Spring interceptor and the Jakarta filter skip error dispatches (`/error`), which belong to the request that failed. Before they logged a second, unrelated request
+- `TraceparentInterceptor` sends the real sampled flag (it always sent `01`) and forwards `tracestate`. Without a span, the flag and `tracestate` of the inbound request are used
+- The Ktor span is ended by the call pipeline interceptor, which is now always installed. `useDefaultInterceptor = false` still disables the scope and trace id propagation
+- Async requests are handled as one request: the Spring interceptor implements `AsyncHandlerInterceptor` and the Jakarta filter checks `isAsyncStarted`. The span, scope and trace id are detached from the first thread when concurrent handling starts, so the next request on that pooled thread gets its own trace; the async dispatch re-attaches the same ones (no second span or "Request started" log) and the request is finished once with the full duration
+- The final HTTP status decides whether a server span is an error. Below 500 the `exception` event stays but the span is not ERROR; 5xx, or an escaped error with no mapped status (recorded as 500), is ERROR. Spring `ErrorResponse`/`ResponseStatusException` and `@ResponseStatus` exceptions that escape to the container count as their 4xx. A client that goes away (`ClientAbortException`, `AsyncRequestNotUsableException`, cancellation) is recorded but never ERROR and gets no status. In Ktor the span now ends when the response is sent, so StatusPages and the engine's own 400/404 answers decide the status and the duration covers them
+- Ktor: the request context (span, scope, trace id) is installed through a forwarding dispatcher. With an unchanged dispatcher, a handler that suspended and resumed on another thread left its span current on a pooled thread, so the next request joined that trace
+- Ktor: supported versions are 2.3.x (built against 2.3.13, tested on 2.3.7 and 2.3.13) and 3.x (the 0.10.0 jar built against Ktor 2 is tested on 3.6.3). The route is read by name at runtime because Ktor 3 renamed the routing event and the `Route` class; if it cannot be read the span is named by the method only. `./gradlew check` runs the tracing tests of the compiled jar on a Ktor 3 server (`logtide-ktor/ktor3-compat`)
+- README documents the preset and the integrations, lists the real artifact ids at 0.10.0, and no longer uses made up trace ids or `X-Trace-ID`
+
+### Security
+
+- `logtide-otel`: OpenTelemetry 1.44.1 to 1.69.0. 1.44.1 is affected by GHSA-ccrj-gw8r-854m (quadratic CPU in W3C `tracestate` parsing, fixed in 1.67.0) and GHSA-rcgg-9c38-7xpx (unbounded allocation in W3C baggage parsing, fixed in 1.62.0). Both are reachable from an inbound `traceparent`/`tracestate`/`baggage` header, and `opentelemetry-api` is exposed as an `api` dependency of the module
+- `logtide-otel`: the OTLP exporter now sends with the JDK HTTP client (`opentelemetry-exporter-sender-jdk`) and the OkHttp sender is excluded. OpenTelemetry 1.67+ depends on OkHttp 5, which would replace the OkHttp 4.12 that `logtide-core` is built against. No other module's runtime dependencies changed
+- Nothing else that is published has a known advisory: the runtime dependencies of `logtide-core`, `-spring`, `-ktor`, `-jakarta` and `-logback` are clean. Spring, Ktor, Servlet and Logback are `compileOnly`, so users keep their own versions
+- Build and test dependencies only (not shipped): Spring Boot 3.5.16 / Spring Framework 6.2.19, Ktor 2.3.13, Logback 1.5.38. The Spring module now compiles against `spring-webmvc` and the Servlet API instead of the whole Boot web starter, which removes Tomcat and Jackson from its build classpath. The modules still compile and pass their tests against Spring Boot 3.2.0, Ktor 2.3.7 and Logback 1.4.14
+
 ## [0.9.8] - 2026-06-11
 
 ### Added

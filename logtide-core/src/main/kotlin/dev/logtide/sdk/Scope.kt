@@ -66,6 +66,8 @@ class Scope(private val maxBreadcrumbs: Int = DEFAULT_MAX_BREADCRUMBS) {
     private var sessionId: String? = null
     private var traceId: String? = null
     private var spanId: String? = null
+    private var traceSampled: Boolean? = null
+    private var traceState: String? = null
     private val breadcrumbs = ArrayDeque<Breadcrumb>()
 
     fun setTag(key: String, value: String): Unit = synchronized(lock) { tags[key] = value }
@@ -81,7 +83,31 @@ class Scope(private val maxBreadcrumbs: Int = DEFAULT_MAX_BREADCRUMBS) {
     fun setTraceContext(traceId: String?, spanId: String? = null): Unit = synchronized(lock) {
         this.traceId = traceId
         this.spanId = spanId
+        this.traceSampled = null
+        this.traceState = null
     }
+
+    /**
+     * Trace context with the W3C sampled flag and `tracestate` of the inbound
+     * request, forwarded by [TraceparentInterceptor] when no span is active.
+     */
+    fun setTraceContext(
+        traceId: String?,
+        spanId: String?,
+        sampled: Boolean?,
+        traceState: String?,
+    ): Unit = synchronized(lock) {
+        this.traceId = traceId
+        this.spanId = spanId
+        this.traceSampled = sampled
+        this.traceState = traceState
+    }
+
+    /** The sampled flag recorded with the trace context, or null when unknown. */
+    fun traceSampled(): Boolean? = synchronized(lock) { traceSampled }
+
+    /** The `tracestate` recorded with the trace context, or null. */
+    fun traceState(): String? = synchronized(lock) { traceState }
 
     fun addBreadcrumb(crumb: Breadcrumb): Unit = synchronized(lock) {
         breadcrumbs.addLast(crumb)
@@ -102,6 +128,8 @@ class Scope(private val maxBreadcrumbs: Int = DEFAULT_MAX_BREADCRUMBS) {
         copy.sessionId = sessionId
         copy.traceId = traceId
         copy.spanId = spanId
+        copy.traceSampled = traceSampled
+        copy.traceState = traceState
         copy.breadcrumbs.addAll(breadcrumbs)
         copy
     }

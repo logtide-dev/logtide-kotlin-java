@@ -40,13 +40,13 @@ fun main() = runBlocking {
 
     // 1. Trace ID Context
     println("1. Trace ID Context")
-    client.withTraceId("demo-trace-123") {
+    client.withTraceId("4bf92f3577b34da6a3ce929d0e0e4736") {
         client.info("demo", "Starting transaction")
         client.info("database", "Executing query")
         client.info("cache", "Updating cache")
         client.info("demo", "Transaction completed")
     }
-    println("✓ Sent 4 logs with trace ID: demo-trace-123\n")
+    println("✓ Sent 4 logs with trace ID: 4bf92f3577b34da6a3ce929d0e0e4736\n")
 
     // 2. Auto-generated Trace ID
     println("2. Auto-generated Trace ID")
@@ -108,8 +108,8 @@ fun main() = runBlocking {
     // 7. Get logs by trace ID
     println("7. Get Logs by Trace ID")
     try {
-        val logs = client.getByTraceId("demo-trace-123")
-        println("  Found ${logs.size} logs for trace ID 'demo-trace-123'")
+        val logs = client.getByTraceId("4bf92f3577b34da6a3ce929d0e0e4736")
+        println("  Found ${logs.size} logs for trace ID '4bf92f3577b34da6a3ce929d0e0e4736'")
     } catch (e: Exception) {
         println("  ✗ Query failed (server not available): ${e.message}")
     }

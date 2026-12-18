@@ -1,7 +1,15 @@
 package dev.logtide.sdk.otel
 
+import dev.logtide.sdk.ActiveSpan
 import dev.logtide.sdk.ActiveTraceContext
 import dev.logtide.sdk.Dsn
+import dev.logtide.sdk.SDK_NAME
+import dev.logtide.sdk.SDK_VERSION
+import io.opentelemetry.api.baggage.propagation.W3CBaggagePropagator
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
+import io.opentelemetry.context.propagation.ContextPropagators
+import io.opentelemetry.context.propagation.TextMapPropagator
+import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
@@ -9,7 +17,6 @@ import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter
 import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor
-import io.opentelemetry.sdk.trace.samplers.Sampler
 
 /**
  * OpenTelemetry tracing preset for LogTide (OTel-native path).
@@ -27,7 +34,13 @@ import io.opentelemetry.sdk.trace.samplers.Sampler
  * val tracer = provider.get("my-app")
  * ```
  *
- * Call `provider.shutdown()` on application exit.
+ * `create` returns a bare tracer provider. To also register the global
+ * OpenTelemetry instance and the W3C propagator, so instrumentation libraries
+ * pick it up, use [createSdk]. Call `shutdown()` on application exit.
+ *
+ * Once configured, the Spring, Ktor and Jakarta integrations open a SERVER
+ * span per request (unless an active span exists) and `TraceparentInterceptor`
+ * opens a CLIENT span per outbound call.
  */
 object LogTideOpenTelemetry {
 
@@ -36,6 +49,10 @@ object LogTideOpenTelemetry {
         AttributeKey.stringKey("deployment.environment")
     private val SERVICE_VERSION: AttributeKey<String> = AttributeKey.stringKey("service.version")
 
+    /**
+     * Builds the tracer provider and wires log correlation and the span hooks
+     * of the web integrations. Does not register anything globally.
+     */
     fun create(
         apiUrl: String? = null,
         apiKey: String? = null,
@@ -44,6 +61,105 @@ object LogTideOpenTelemetry {
         environment: String? = null,
         release: String? = null,
         tracesSampleRate: Double = 1.0,
+    ): SdkTracerProvider {
+        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate)
+        install(provider)
+        return provider
+    }
+
+    /**
+     * Same configuration as [create], returned as an [OpenTelemetrySdk] that is
+     * registered as the global OpenTelemetry (when [registerGlobal] is true)
+     * with the W3C trace context and baggage propagators, so instrumentation
+     * libraries and `GlobalOpenTelemetry.get()` use it. Throws
+     * `IllegalStateException` when a global instance is already set. Call
+     * `sdk.close()` on application exit.
+     */
+    @JvmOverloads
+    @JvmStatic
+    fun createSdk(
+        apiUrl: String? = null,
+        apiKey: String? = null,
+        dsn: String? = null,
+        service: String,
+        environment: String? = null,
+        release: String? = null,
+        tracesSampleRate: Double = 1.0,
+        registerGlobal: Boolean = true,
+    ): OpenTelemetrySdk {
+        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate)
+        val builder = OpenTelemetrySdk.builder()
+            .setTracerProvider(provider)
+            .setPropagators(
+                ContextPropagators.create(
+                    TextMapPropagator.composite(
+                        W3CTraceContextPropagator.getInstance(),
+                        W3CBaggagePropagator.getInstance(),
+                    )
+                )
+            )
+        val sdk = try {
+            if (registerGlobal) builder.buildAndRegisterGlobal() else builder.build()
+        } catch (e: RuntimeException) {
+            provider.shutdown()
+            throw e
+        }
+        install(provider)
+        return sdk
+    }
+
+    /**
+     * Wire an existing tracer provider into LogTide: log correlation with the
+     * active span, SERVER spans in the web integrations and CLIENT spans in
+     * `TraceparentInterceptor`. Called by [create] and [createSdk]; use it
+     * directly when you build the provider yourself (pair it with
+     * [LogTideSampler.create]).
+     */
+    @JvmStatic
+    fun install(provider: SdkTracerProvider) {
+        val tracer = provider.get(SDK_NAME, SDK_VERSION)
+
+        // Log/trace correlation: entries captured inside an active span carry
+        // its trace context (resolution: explicit -> active span -> scope).
+        ActiveTraceContext.detailsProvider = {
+            val context = Span.current().spanContext
+            if (context.isValid) {
+                ActiveSpan(
+                    context.traceId,
+                    context.spanId,
+                    context.isSampled,
+                    context.traceState.takeUnless { it.isEmpty }?.let(::traceStateHeader),
+                )
+            } else {
+                null
+            }
+        }
+        ActiveTraceContext.provider = {
+            val context = Span.current().spanContext
+            if (context.isValid) context.traceId to context.spanId else null
+        }
+        ActiveTraceContext.serverSpanStarter = { method, path, header ->
+            OtelServerSpan.start(tracer, method, path, header)
+        }
+        ActiveTraceContext.clientSpanStarter = { method, url ->
+            OtelClientSpan.start(tracer, method, url)
+        }
+    }
+
+    private fun traceStateHeader(state: io.opentelemetry.api.trace.TraceState): String {
+        val parts = mutableListOf<String>()
+        state.forEach { key, value -> parts.add("$key=$value") }
+        return parts.joinToString(",")
+    }
+
+    private fun buildProvider(
+        apiUrl: String?,
+        apiKey: String?,
+        dsn: String?,
+        service: String,
+        environment: String?,
+        release: String?,
+        tracesSampleRate: Double,
     ): SdkTracerProvider {
         var url = apiUrl
         var key = apiKey
@@ -68,19 +184,10 @@ object LogTideOpenTelemetry {
             .addHeader("X-API-Key", key)
             .build()
 
-        val provider = SdkTracerProvider.builder()
+        return SdkTracerProvider.builder()
             .setResource(Resource.getDefault().merge(Resource.create(attributes.build())))
-            .setSampler(Sampler.parentBased(Sampler.traceIdRatioBased(tracesSampleRate)))
+            .setSampler(LogTideSampler.create(tracesSampleRate))
             .addSpanProcessor(BatchSpanProcessor.builder(exporter).build())
             .build()
-
-        // Log/trace correlation: entries captured inside an active span carry
-        // its trace context (resolution: explicit -> active span -> scope).
-        ActiveTraceContext.provider = {
-            val context = Span.current().spanContext
-            if (context.isValid) context.traceId to context.spanId else null
-        }
-
-        return provider
     }
 }

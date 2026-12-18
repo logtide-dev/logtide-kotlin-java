@@ -4,7 +4,9 @@ plugins {
 
 dependencies {
     implementation(project(":logtide-core"))
-    compileOnly(frameworks.spring.boot.starter.web)
+    testImplementation(project(":logtide-otel"))
+    compileOnly(frameworks.spring.webmvc)
+    compileOnly(frameworks.jakarta.servlet.api)
 
     testImplementation(frameworks.bundles.test.spring)
     testImplementation(frameworks.bundles.test.jakarta)
