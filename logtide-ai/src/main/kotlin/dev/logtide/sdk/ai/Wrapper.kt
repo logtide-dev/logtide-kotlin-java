@@ -51,11 +51,12 @@ internal class Wrapper(
             if (arguments.isEmpty() && returns.isInterface && isService(returns)) {
                 val child = call(target, method, arguments) ?: return null
                 val nowAsync = if (method.name == "async") true else if (method.name == "sync") false else async
-                // a synchronous client is only followed where a lazy helper can be reached
-                if (!nowAsync && !leadsToLazyHelper(returns)) return child
+                // a synchronous client is only followed to `async()` and where a lazy helper can be reached
+                val client = packages.first() in returns.name
+                if (!nowAsync && !client && !leadsToLazyHelper(returns)) return child
                 return proxy(returns, child, path + Step(method, arguments), nowAsync)
             }
-            if (async || method.name in LAZY) {
+            if ((async && method.name != "close") || method.name in LAZY) {
                 val captured = attempt { Captured.now().takeUnless { it.isEmpty } }
                 if (captured != null) {
                     attempt { bound(captured) }?.let { return call(it, method, arguments) }
@@ -81,11 +82,8 @@ internal class Wrapper(
         private fun derive(args: Array<Any?>): Any {
             @Suppress("UNCHECKED_CAST")
             val modifier = args[0] as Consumer<Any?>
-            val method = target.javaClass.methods.first { it.name == "withOptions" && it.parameterCount == 1 }
-                .also { safe { it.isAccessible = true } }
             if (path.isEmpty()) {
-                val derived = call(raw, method.takeIf { it.declaringClass.isInstance(raw) } ?: withOptions(raw), args)!!
-                return Wrapper(derived, type, record, packages).build()
+                return Wrapper(call(raw, withOptions(raw), args)!!, type, record, packages).build()
             }
             val service = withOptions(target)
             val step = Step(service, arrayOf<Any?>(modifier))

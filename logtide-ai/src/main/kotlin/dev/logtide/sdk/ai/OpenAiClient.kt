@@ -64,20 +64,20 @@ private fun install(builder: ClientOptions.Builder, options: AiOptions, captured
     val field = builder.javaClass.getDeclaredField("httpClient").apply { isAccessible = true }
     var transport = field.get(builder) as HttpClient
     // a client wrapped before and taken apart again is not recorded twice
-    if (transport is Recording) transport = transport.delegate
+    if (transport is OpenAiTransport) transport = transport.delegate
     val recorder = Recorder(openAi, options, captured)
-    val recording = Recording(transport, recorder)
+    val recording = OpenAiTransport(transport, recorder)
     // set on the field: the setter would add an owner that closes the shared transport
     field.set(
         builder,
-        if (transport is WebSocketClient) WebSocketRecording(recording, transport) else recording,
+        if (transport is WebSocketClient) OpenAiSocketTransport(recording, transport) else recording,
     )
 }
 
-private class WebSocketRecording(http: HttpClient, sockets: WebSocketClient) :
+private class OpenAiSocketTransport(http: HttpClient, sockets: WebSocketClient) :
     HttpClient by http, WebSocketClient by sockets
 
-private class Recording(val delegate: HttpClient, private val recorder: Recorder) : HttpClient {
+private class OpenAiTransport(val delegate: HttpClient, private val recorder: Recorder) : HttpClient {
 
     private fun begin(request: HttpRequest): Exchange? = attempt {
         recorder.begin(
@@ -94,7 +94,7 @@ private class Recording(val delegate: HttpClient, private val recorder: Recorder
 
     private fun observe(exchange: Exchange, response: HttpResponse): HttpResponse = attempt {
         exchange.response(response.statusCode(), response.headers().values("content-type").firstOrNull())
-        Watched(response, exchange)
+        OpenAiResponse(response, exchange)
     } ?: response
 
     override fun execute(request: HttpRequest, requestOptions: RequestOptions): HttpResponse {
@@ -156,7 +156,7 @@ private class Recording(val delegate: HttpClient, private val recorder: Recorder
 }
 
 // no `by` delegation: the interface's own default methods must read the watched body
-private class Watched(private val response: HttpResponse, private val exchange: Exchange) : HttpResponse {
+private class OpenAiResponse(private val response: HttpResponse, private val exchange: Exchange) : HttpResponse {
     private val watched: InputStream by lazy { exchange.watch(response.body()) }
 
     override fun statusCode(): Int = response.statusCode()
