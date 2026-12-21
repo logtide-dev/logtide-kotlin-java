@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-22
+
+### Added
+
+- **New module `logtide-ai`**: records calls to language models as spans with the OpenTelemetry GenAI attributes (model, token usage with cached tokens, finish reasons, conversation id, error type). Needs the preset of `logtide-otel`; without it the wrapped clients record nothing
+- `wrapOpenAI` for `com.openai:openai-java` (chat completions, responses, completions, embeddings) and `wrapAnthropic` for `com.anthropic:anthropic-java` (messages, stable and beta), synchronous, asynchronous and streaming, including the tool runner and message threads. Both clients are optional dependencies
+- `startAiCall` for any other provider and for tool executions, `withConversation` and `withConversationSuspend`
+- Content capture is off by default. When on, images and files are reduced to type and size, their links are removed, and each attribute is kept under 10 240 characters
+- `wrapAnthropic` turns off the client's own OpenTelemetry spans on the returned client, so that a call is not counted twice
+- `ScopeContext.currentOrNull()` and `LogTideOpenTelemetry.tracer()`
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

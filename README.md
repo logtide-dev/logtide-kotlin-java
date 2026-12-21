@@ -26,6 +26,7 @@
 - ✅ **Query API** for searching and filtering logs
 - ✅ **Live tail** with Server-Sent Events (SSE)
 - ✅ **Distributed tracing**: OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
+- ✅ **AI calls**: OpenAI and Anthropic clients recorded as spans, content off by default
 - ✅ **Global metadata** added to all logs
 - ✅ **Structured error serialization**
 - ✅ **Internal metrics** (logs sent, errors, latency, etc.)
@@ -40,13 +41,14 @@
 
 ## Installation
 
-Group `io.github.logtide-dev`, current version `0.10.0`. `logtide-core` has the client; add the
+Group `io.github.logtide-dev`, current version `0.11.0`. `logtide-core` has the client; add the
 modules you use:
 
 | Artifact          | Contents                                            |
 | ----------------- | --------------------------------------------------- |
 | `logtide-core`    | `LogTideClient`, scopes, `TraceparentInterceptor`   |
 | `logtide-otel`    | OpenTelemetry tracing preset                        |
+| `logtide-ai`      | AI calls: OpenAI and Anthropic wrappers, manual spans |
 | `logtide-spring`  | Spring Boot `LogTideInterceptor`                    |
 | `logtide-ktor`    | Ktor `LogTidePlugin`                                |
 | `logtide-jakarta` | Jakarta Servlet `LogTideFilter`                     |
@@ -56,9 +58,9 @@ modules you use:
 
 ```kotlin
 dependencies {
-    implementation("io.github.logtide-dev:logtide-core:0.10.0")
-    implementation("io.github.logtide-dev:logtide-otel:0.10.0")    // tracing preset
-    implementation("io.github.logtide-dev:logtide-spring:0.10.0")  // or -ktor, -jakarta, -logback
+    implementation("io.github.logtide-dev:logtide-core:0.11.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")    // tracing preset
+    implementation("io.github.logtide-dev:logtide-spring:0.11.0")  // or -ktor, -jakarta, -logback
 }
 ```
 
@@ -66,9 +68,9 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.logtide-dev:logtide-core:0.10.0'
-    implementation 'io.github.logtide-dev:logtide-otel:0.10.0'
-    implementation 'io.github.logtide-dev:logtide-spring:0.10.0'
+    implementation 'io.github.logtide-dev:logtide-core:0.11.0'
+    implementation 'io.github.logtide-dev:logtide-otel:0.11.0'
+    implementation 'io.github.logtide-dev:logtide-spring:0.11.0'
 }
 ```
 
@@ -78,12 +80,12 @@ dependencies {
 <dependency>
     <groupId>io.github.logtide-dev</groupId>
     <artifactId>logtide-core</artifactId>
-    <version>0.10.0</version>
+    <version>0.11.0</version>
 </dependency>
 <dependency>
     <groupId>io.github.logtide-dev</groupId>
     <artifactId>logtide-otel</artifactId>
-    <version>0.10.0</version>
+    <version>0.11.0</version>
 </dependency>
 ```
 
@@ -226,7 +228,7 @@ The `logtide-otel` module configures the official OpenTelemetry SDK to export sp
 
 ```kotlin
 dependencies {
-    implementation("io.github.logtide-dev:logtide-otel:0.10.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")
 }
 ```
 
@@ -333,6 +335,131 @@ client.withNewTraceId {
 ```
 
 An explicit trace ID wins over the active span, which wins over the scope and the client-level ID.
+
+---
+
+## AI calls
+
+The `logtide-ai` module records calls to language models as spans, so LogTide can show them as
+conversations with token counts. It wraps the official clients
+`com.openai:openai-java` and `com.anthropic:anthropic-java`, synchronous and asynchronous. Both are
+optional: add the one you use yourself. It is tested with openai-java 5.10.0 and anthropic-java 3.26.0.
+
+```kotlin
+dependencies {
+    implementation("io.github.logtide-dev:logtide-ai:0.11.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")
+    implementation("com.openai:openai-java:5.10.0")          // and/or
+    implementation("com.anthropic:anthropic-java:3.26.0")
+}
+```
+
+Initialise the [tracing preset](#opentelemetry-preset) first, then wrap the client. The wrapped client
+behaves like the one you pass, which is left untouched. Without the preset nothing is recorded.
+
+```kotlin
+import dev.logtide.sdk.ai.AiOptions
+import dev.logtide.sdk.ai.withConversation
+import dev.logtide.sdk.ai.wrapAnthropic
+import dev.logtide.sdk.ai.wrapOpenAI
+import dev.logtide.sdk.otel.LogTideOpenTelemetry
+
+LogTideOpenTelemetry.createSdk(dsn = "https://lp_key@logs.example.com", service = "assistant")
+
+val openai = wrapOpenAI(OpenAIOkHttpClient.fromEnv())
+val anthropic = wrapAnthropic(AnthropicOkHttpClient.fromEnv(), AiOptions(captureContent = false))
+
+withConversation("chat-42") {
+    openai.chat().completions().create(params)
+}
+```
+
+```java
+import dev.logtide.sdk.ai.AiOptions;
+import dev.logtide.sdk.ai.LogTideAi;
+import dev.logtide.sdk.ai.LogTideAnthropic;
+import dev.logtide.sdk.ai.LogTideOpenAI;
+
+OpenAIClient openai = LogTideOpenAI.wrapOpenAI(OpenAIOkHttpClient.fromEnv());
+AnthropicClient anthropic =
+    LogTideAnthropic.wrapAnthropic(AnthropicOkHttpClient.fromEnv(), new AiOptions(false));
+
+ChatCompletion answer =
+    LogTideAi.withConversation("chat-42", () -> openai.chat().completions().create(params));
+
+try (var conversation = LogTideAi.openConversation("chat-42")) {
+    anthropic.messages().create(messageParams);
+}
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `captureContent` | `false` | Record messages, system instructions and provider error messages |
+| `conversationId` | unset | Conversation of every call of the client; `withConversation` wins over it |
+| `provider` | `openai` / `anthropic` | Replaces `gen_ai.provider.name`, for compatible providers |
+
+Each span is named `{operation} {model}` and carries the model, token usage (cached tokens included),
+finish reasons and, on failure, the error type. With content off no prompt, answer, tool argument or
+provider error message leaves the application. With content on, images and files are reduced to their
+type and size and their links are removed; embedding input is never recorded.
+
+### Anthropic spans are turned off
+
+`anthropic-java` has OpenTelemetry spans of its own, on by default. To avoid counting every call
+twice, `wrapAnthropic` turns them off on the client it returns, when the preset is already installed.
+If you wrap before initialising LogTide, turn them off yourself with `.openTelemetry(false)` on the
+client builder, or with `ANTHROPIC_OPEN_TELEMETRY=false`. To keep their spans instead, use the client
+without `wrapAnthropic`. `openai-java` has no tracing of its own; if an agent or instrumentation
+library traces it, turn one of the two off.
+
+### Conversations and parents
+
+A call is a child of the active span, else of the current scope's span, else it starts a new trace.
+The conversation and the parent are taken when you call the client, so helpers that send later (the
+Anthropic tool runner and message threads) and asynchronous calls keep them.
+
+In coroutines use `withConversationSuspend`, which follows the coroutine across threads:
+
+```kotlin
+withConversationSuspend("chat-42") {
+    openai.async().chat().completions().create(params).await()
+}
+```
+
+`withConversation` is bound to the thread. A call made from a `thenCompose` or from another executor
+is outside it: wrap that block again, or set `conversationId` on the wrapper.
+
+### Manual calls
+
+For any other provider, or to record the tools your code runs:
+
+```kotlin
+startAiCall(AiCallInfo(provider = "mistral", model = "mistral-large")).use { call ->
+    try {
+        val result = callTheModel()
+        call.recordUsage(AiUsage(inputTokens = result.promptTokens, outputTokens = result.completionTokens))
+    } catch (e: Exception) {
+        call.recordError(e)
+        throw e
+    }
+}
+
+startAiCall(AiCallInfo(operation = "execute_tool", toolName = "weather")).use { runTheTool() }
+```
+
+```java
+try (AiCall call = LogTideAi.startAiCall(
+        AiCallInfo.builder().provider("mistral").model("mistral-large").build())) {
+    call.recordUsage(new AiUsage(120L, 40L));
+}
+```
+
+### Limits
+
+- A request that is retried gives one span per attempt: only the last one has tokens, and it carries `http.request.resend_count`.
+- A response that is never read or closed is not recorded.
+- Code inside a tool run by the Anthropic tool runner sees the context of the thread that iterates the runner.
+- WebSocket and realtime APIs, batches and token counting are not recorded.
 
 ---
 
