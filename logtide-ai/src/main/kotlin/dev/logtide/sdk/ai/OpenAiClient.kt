@@ -68,11 +68,12 @@ private fun install(builder: ClientOptions.Builder, options: AiOptions, captured
     val recorder = Recorder(openAi, options, captured)
     val recording = OpenAiTransport(transport, recorder)
     // set on the field: the setter would add an owner that closes the shared transport
-    field.set(
-        builder,
-        if (transport is WebSocketClient) OpenAiSocketTransport(recording, transport) else recording,
-    )
+    // older clients have no WebSocket interface: that must not stop the recording
+    field.set(builder, attempt { sockets(recording, transport) } ?: recording)
 }
+
+private fun sockets(recording: HttpClient, transport: HttpClient): HttpClient? =
+    if (transport is WebSocketClient) OpenAiSocketTransport(recording, transport) else null
 
 private class OpenAiSocketTransport(http: HttpClient, sockets: WebSocketClient) :
     HttpClient by http, WebSocketClient by sockets

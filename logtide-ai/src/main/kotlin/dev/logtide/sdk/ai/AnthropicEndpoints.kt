@@ -13,7 +13,7 @@ private fun part(block: JsonObject): List<AiPart> = when (val type = block.text(
         listOf(AiPart.toolCall(block.text("id"), block.text("name"), arguments(block["input"])))
     "tool_result", "mcp_tool_result" -> {
         val content = block["content"]
-        val response = if (content is JsonArray) content.filterIsInstance<JsonObject>().flatMap(::part) else content
+        val response: Any? = if (content is JsonArray) content.filterIsInstance<JsonObject>().flatMap(::part) else content
         listOf(AiPart.toolCallResponse(block.text("tool_use_id"), response))
     }
     "image", "document" -> listOf(filePart(type, block))

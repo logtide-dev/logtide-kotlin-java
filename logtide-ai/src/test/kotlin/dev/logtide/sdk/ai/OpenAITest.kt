@@ -9,6 +9,13 @@ import com.openai.models.responses.ResponseCreateParams
 import dev.logtide.sdk.ActiveTraceContext
 import io.opentelemetry.api.trace.SpanKind
 import io.opentelemetry.api.trace.StatusCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.future.await
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.SocketPolicy
 import java.util.concurrent.CompletableFuture
@@ -272,6 +279,42 @@ class OpenAITest : AiTest() {
 
         val spans = spans(10)
         (1..5).forEach { n -> assertEquals(2, spans.count { it.string("gen_ai.conversation.id") == "c$n" }) }
+    }
+
+    @Test
+    fun `A10 coroutines around the asynchronous client`() = runBlocking {
+        answer = { _, _ -> json(completion()).setHeadersDelay(50, TimeUnit.MILLISECONDS) }
+        val client = client().async()
+        (1..5).map { n ->
+            async(Dispatchers.Default) {
+                withConversationSuspend("k$n") {
+                    delay(10)
+                    client.chat().completions().create(chat("k$n")).await()
+                    withContext(Dispatchers.IO) { client.chat().completions().create(chat("k$n")).await() }
+                }
+            }
+        }.awaitAll()
+
+        val spans = spans(10)
+        (1..5).forEach { n -> assertEquals(2, spans.count { it.string("gen_ai.conversation.id") == "k$n" }) }
+    }
+
+    @Test
+    fun `usage and model of a response too long to keep whole`() {
+        val vector = List(200_000) { "0.123456789012345" }.joinToString(",")
+        answer = { _, _ ->
+            json(
+                """{"object":"list","data":[{"object":"embedding","index":0,"embedding":[$vector]},
+                   {"object":"embedding","index":1,"embedding":[$vector]}],
+                   "model":"text-embedding-test","usage":{"prompt_tokens":8000,"total_tokens":8000}}"""
+            )
+        }
+        val params = EmbeddingCreateParams.builder().model("text-embedding-test").input("x").build()
+        assertEquals(2, client().embeddings().create(params).dataOrThrow().size)
+
+        val span = span()
+        assertEquals("text-embedding-test", span.string("gen_ai.response.model"))
+        assertEquals(8000, span.long("gen_ai.usage.input_tokens"))
     }
 
     @Test
