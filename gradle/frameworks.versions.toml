@@ -4,6 +4,8 @@ ktor = "2.3.13"
 jakarta = "6.0.0"
 logback = "1.5.38"
 opentelemetry = "1.69.0"
+openai = "5.10.0"
+anthropic = "3.26.0"
 
 [plugins]
 
@@ -14,6 +16,10 @@ logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "lo
 opentelemetry-sdk = { module = "io.opentelemetry:opentelemetry-sdk", version.ref = "opentelemetry" }
 opentelemetry-exporter-otlp = { module = "io.opentelemetry:opentelemetry-exporter-otlp", version.ref = "opentelemetry" }
 opentelemetry-exporter-sender-jdk = { module = "io.opentelemetry:opentelemetry-exporter-sender-jdk", version.ref = "opentelemetry" }
+openai-java-core = { module = "com.openai:openai-java-core", version.ref = "openai" }
+openai-java = { module = "com.openai:openai-java", version.ref = "openai" }
+anthropic-java-core = { module = "com.anthropic:anthropic-java-core", version.ref = "anthropic" }
+anthropic-java = { module = "com.anthropic:anthropic-java", version.ref = "anthropic" }
 
 # Test
 ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref = "ktor" }

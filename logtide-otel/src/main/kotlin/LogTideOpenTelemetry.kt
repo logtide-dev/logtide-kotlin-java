@@ -13,6 +13,7 @@ import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
+import io.opentelemetry.api.trace.Tracer
 import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter
 import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.trace.SdkTracerProvider
@@ -118,6 +119,7 @@ object LogTideOpenTelemetry {
     @JvmStatic
     fun install(provider: SdkTracerProvider) {
         val tracer = provider.get(SDK_NAME, SDK_VERSION)
+        installed = tracer
 
         // Log/trace correlation: entries captured inside an active span carry
         // its trace context (resolution: explicit -> active span -> scope).
@@ -145,6 +147,16 @@ object LogTideOpenTelemetry {
             OtelClientSpan.start(tracer, method, url)
         }
     }
+
+    @Volatile
+    private var installed: Tracer? = null
+
+    /**
+     * The tracer of the installed preset, or null when nothing is installed (or
+     * [ActiveTraceContext.reset] removed it). Used by `logtide-ai`.
+     */
+    @JvmStatic
+    fun tracer(): Tracer? = installed.takeIf { ActiveTraceContext.serverSpanStarter != null }
 
     private fun traceStateHeader(state: io.opentelemetry.api.trace.TraceState): String {
         val parts = mutableListOf<String>()
