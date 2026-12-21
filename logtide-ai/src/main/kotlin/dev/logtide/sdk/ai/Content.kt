@@ -71,8 +71,9 @@ internal object Content {
 
     private fun base64Size(data: String) = data.trimEnd('=').length * 3L / 4
 
-    private fun scrubText(text: String): String {
-        if (text.length >= LONG_BINARY && BASE64.matches(text)) return "[binary data, ${base64Size(text)} bytes]"
+    /** [data] is true for what a tool was given or answered, where a bare file may be a plain string. */
+    private fun scrubText(text: String, data: Boolean = false): String {
+        if (data && text.length >= LONG_BINARY && BASE64.matches(text)) return "[binary data, ${base64Size(text)} bytes]"
         if (";base64," !in text) return text
         return DATA_URL.replace(text) { "[file ${it.groupValues[1]}, ${base64Size(it.groupValues[2])} bytes]" }
     }
@@ -83,28 +84,28 @@ internal object Content {
      * Reduce files and links at any depth. With [parts] false (the arguments of a
      * tool) only file bytes are replaced.
      */
-    fun scrub(value: JsonElement, parts: Boolean = true, depth: Int = 0): JsonElement = when {
+    fun scrub(value: JsonElement, parts: Boolean = true, data: Boolean = false, depth: Int = 0): JsonElement = when {
         depth > MAX_DEPTH -> JsonPrimitive("[too deep]")
-        value is JsonArray -> JsonArray(value.map { scrub(it, parts, depth + 1) })
-        value is JsonObject -> scrubObject(value, parts, depth)
-        value is JsonPrimitive && value.isString -> JsonPrimitive(scrubString(value.content, parts, depth))
+        value is JsonArray -> JsonArray(value.map { scrub(it, parts, data, depth + 1) })
+        value is JsonObject -> scrubObject(value, parts, data, depth)
+        value is JsonPrimitive && value.isString -> JsonPrimitive(scrubString(value.content, parts, data, depth))
         else -> value
     }
 
     /** A string may be JSON itself, as tool results often are: files in there are found too. */
-    private fun scrubString(text: String, parts: Boolean, depth: Int): String {
+    private fun scrubString(text: String, parts: Boolean, data: Boolean, depth: Int): String {
         val start = text.trimStart().firstOrNull()
         if (parts && (start == '{' || start == '[')) {
             val parsed = runCatching { Json.parseToJsonElement(text) }.getOrNull()
             if (parsed is JsonObject || parsed is JsonArray) {
-                val scrubbed = scrub(parsed, true, depth + 1)
-                return if (scrubbed == parsed) scrubText(text) else scrubbed.toString()
+                val scrubbed = scrub(parsed, true, data, depth + 1)
+                return if (scrubbed == parsed) scrubText(text, data) else scrubbed.toString()
             }
         }
-        return scrubText(text)
+        return scrubText(text, data)
     }
 
-    private fun scrubObject(value: JsonObject, parts: Boolean, depth: Int): JsonElement {
+    private fun scrubObject(value: JsonObject, parts: Boolean, data: Boolean, depth: Int): JsonElement {
         val names = value.keys.associateBy(::norm)
         val type = string(value["type"])?.let(::norm)
         if (parts) {
@@ -116,6 +117,7 @@ internal object Content {
         val linkPart = parts && type != null &&
             (type in LINK_PARTS || type.endsWith("location") || type.endsWith("citation"))
         val toolCall = type == "toolcall" || type == "tooluse" || type == "functioncall"
+        val toolAnswer = type == "toolcallresponse" || type == "toolresult" || type == "functioncalloutput"
         val out = LinkedHashMap<String, JsonElement>()
         for ((key, item) in value) {
             val name = norm(key)
@@ -129,7 +131,11 @@ internal object Content {
                     out[key] = JsonPrimitive("[binary data, ${base64Size(text.substringAfter(','))} bytes]")
                 // a block of text is ordinary text
                 text != null && type == "text" -> out[key] = JsonPrimitive(scrubText(text))
-                else -> out[key] = scrub(item, parts && !(toolCall && (name == "arguments" || name == "input")), depth + 1)
+                else -> {
+                    val isArguments = toolCall && (name == "arguments" || name == "input")
+                    val isAnswer = toolAnswer && (name == "response" || name == "content" || name == "output")
+                    out[key] = scrub(item, parts && !isArguments, data || isArguments || isAnswer, depth + 1)
+                }
             }
         }
         return JsonObject(out)
@@ -230,7 +236,7 @@ internal object Content {
 
     /** Tool arguments or a tool result: text as it is, anything else as JSON. */
     fun value(input: Any, isResult: Boolean): String {
-        val json = scrub(toJson(input), isResult)
+        val json = scrub(toJson(input), isResult, data = true)
         if (json is JsonPrimitive && json.isString) return text(json.content)
         val encoded = json.toString()
         return if (encoded.length <= MAX_LENGTH) encoded else shrink(json, "\"[truncated]\"")

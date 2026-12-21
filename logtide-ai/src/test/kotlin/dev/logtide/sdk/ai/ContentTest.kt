@@ -92,6 +92,12 @@ class ContentTest : AiTest() {
     }
 
     @Test
+    fun `long text without spaces in a message is text, not a file`() {
+        val word = "a".repeat(600)
+        assertTrue(word in record(listOf(AiMessage("user", listOf(AiPart.text(word)))))!!)
+    }
+
+    @Test
     fun `over the limit the oldest messages go first and the JSON stays valid`() {
         val json = record((0..30).map { AiMessage("user", listOf(AiPart.text("m$it " + "x".repeat(1000)))) })!!
         assertTrue(json.length <= 10_240)
