@@ -80,9 +80,8 @@ internal class Exchange(
 ) {
     private var done = false
     private var status = 0
-    private var read = false
 
-    /** Whether the application gave up on a call whose answer the client will then drop unread. */
+    /** Whether the application gave up on the call, where the client only notes it. */
     var aborted: () -> Boolean = { false }
 
     // what was read of the response
@@ -162,7 +161,6 @@ internal class Exchange(
     @Synchronized
     fun data(bytes: ByteArray, offset: Int, length: Int) {
         if (done || length <= 0) return
-        read = true
         safe {
             val reader = events
             if (reader != null) {
@@ -184,7 +182,7 @@ internal class Exchange(
     fun finish() {
         if (done) return
         done = true
-        safe { if (!read && !streaming && status in 1..399 && aborted()) call.fail("CancellationException") }
+        safe { if (!streaming && status in 1..399 && aborted()) call.fail("CancellationException") }
         safe { collect() }
         body = null
         collector = null

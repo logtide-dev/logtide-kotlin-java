@@ -94,6 +94,29 @@ class SafetyTest : AiTest() {
         }
     }
 
+    @Test
+    fun `aborting after the headers and before the body ends the span as an error`() {
+        answer = { request, _ ->
+            val body = if (request.path!!.endsWith("/messages")) {
+                """{"id":"m","type":"message","role":"assistant","model":"c","content":[],"stop_reason":"end_turn",
+                   "usage":{"input_tokens":1,"output_tokens":1}}"""
+            } else {
+                completion()
+            }
+            json(body).setBodyDelay(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        val openai = wrapOpenAI(openAI(url)).async()
+        val anthropic = wrapAnthropic(anthropicClient()).async()
+        val futures = listOf(
+            openai.chat().completions().create(chat()),
+            anthropic.messages().create(anthropicParams("hi")),
+        )
+        Thread.sleep(700)
+        futures.forEach { it.cancel(true) }
+
+        spans(2).forEach { assertEquals(io.opentelemetry.api.trace.StatusCode.ERROR, it.status.statusCode) }
+    }
+
     private fun installFailing(onStart: Boolean, onEnd: Boolean) {
         val failing = object : SpanProcessor {
             override fun onStart(parentContext: Context, span: ReadWriteSpan) {

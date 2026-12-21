@@ -97,6 +97,7 @@ private class AnthropicTransport(private val delegate: HttpClient, private val r
 
     override fun executeAsync(request: HttpRequest, requestOptions: RequestOptions): CompletableFuture<HttpResponse> {
         val exchange = begin(request) ?: return delegate.executeAsync(request, requestOptions)
+        safe { onCancel(request) { exchange.cancelled() } }
         val transport = try {
             delegate.executeAsync(request, requestOptions)
         } catch (e: Throwable) {
@@ -126,6 +127,17 @@ private class AnthropicTransport(private val delegate: HttpClient, private val r
     }
 
     override fun close() = delegate.close()
+
+    /**
+     * Cancelling the future of an asynchronous call closes the response below
+     * the interceptors. The signal has no public accessor.
+     */
+    private fun onCancel(request: HttpRequest, action: () -> Unit) {
+        val signal = HttpRequest::class.java.getDeclaredField("cancellation")
+            .apply { isAccessible = true }
+            .get(request) as CompletableFuture<*>
+        signal.thenRun { safe(action) }
+    }
 }
 
 // no `by` delegation: the interface's own default methods must read the watched body
