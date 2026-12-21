@@ -4,7 +4,7 @@ plugins {
 }
 
 dependencies {
-    implementation(project(":logtide-core"))
+    api(project(":logtide-core"))
     implementation(project(":logtide-otel"))
     implementation(libs.bundles.kotlin.serialization)
     // The provider clients are optional: applications bring their own
