@@ -75,6 +75,25 @@ class SafetyTest : AiTest() {
         }
     }
 
+    @Test
+    fun `A05 with content on the error keeps its message and the span ends`() {
+        answer = { _, _ -> json(apiError("quota MARKER"), 400) }
+        val options = AiOptions(captureContent = true)
+        val openai = wrapOpenAI(openAI(url), options)
+        val anthropic = wrapAnthropic(anthropicClient(), options)
+        assertFailsWith<Exception> { openai.chat().completions().create(chat()) }
+        assertFailsWith<Exception> { openai.async().chat().completions().create(chat()).join() }
+        assertFailsWith<Exception> { openai.chat().completions().createStreaming(chat()) }
+        assertFailsWith<Exception> { anthropic.messages().create(anthropicParams("hi")) }
+        assertFailsWith<Exception> { anthropic.async().messages().create(anthropicParams("hi")).join() }
+        assertFailsWith<Exception> { anthropic.messages().createStreaming(anthropicParams("hi")) }
+
+        spans(6).forEach {
+            assertEquals("BadRequestException", it.string("error.type"))
+            assertEquals("quota MARKER", it.status.description)
+        }
+    }
+
     private fun installFailing(onStart: Boolean, onEnd: Boolean) {
         val failing = object : SpanProcessor {
             override fun onStart(parentContext: Context, span: ReadWriteSpan) {
