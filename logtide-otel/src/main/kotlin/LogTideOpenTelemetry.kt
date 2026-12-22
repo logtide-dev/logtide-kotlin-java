@@ -14,10 +14,17 @@ import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.Tracer
+import io.opentelemetry.context.Context
 import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter
+import io.opentelemetry.sdk.common.CompletableResultCode
+import io.opentelemetry.sdk.trace.ReadWriteSpan
+import io.opentelemetry.sdk.trace.ReadableSpan
+import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /**
  * OpenTelemetry tracing preset for LogTide (OTel-native path).
@@ -120,6 +127,7 @@ object LogTideOpenTelemetry {
     fun install(provider: SdkTracerProvider) {
         val tracer = provider.get(SDK_NAME, SDK_VERSION)
         installed = tracer
+        installedProvider = provider
 
         // Log/trace correlation: entries captured inside an active span carry
         // its trace context (resolution: explicit -> active span -> scope).
@@ -157,6 +165,58 @@ object LogTideOpenTelemetry {
      */
     @JvmStatic
     fun tracer(): Tracer? = installed.takeIf { ActiveTraceContext.serverSpanStarter != null }
+
+    @Volatile
+    private var installedProvider: SdkTracerProvider? = null
+
+    private val beforeShutdown = CopyOnWriteArrayList<Runnable>()
+
+    private val shutdownHook by lazy {
+        // at process end: finish what is open, then send it
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                runBeforeShutdown()
+                installedProvider?.forceFlush()?.join(5, TimeUnit.SECONDS)
+            }
+        )
+    }
+
+    /**
+     * Run [action] before the preset's provider shuts down and when the JVM
+     * exits, while spans can still be sent. Used by `logtide-ai`.
+     */
+    @JvmStatic
+    fun beforeShutdown(action: Runnable) {
+        beforeShutdown.add(action)
+        shutdownHook
+    }
+
+    /**
+     * A span processor for a tracer provider you build yourself: add it before
+     * your exporter's processor so that spans still open when the provider shuts
+     * down are ended and sent. [create] and [createSdk] already have it.
+     */
+    @JvmStatic
+    fun openSpansProcessor(): SpanProcessor = object : SpanProcessor {
+        override fun onStart(parentContext: Context, span: ReadWriteSpan) {}
+        override fun isStartRequired() = false
+        override fun onEnd(span: ReadableSpan) {}
+        override fun isEndRequired() = false
+        override fun shutdown(): CompletableResultCode {
+            runBeforeShutdown()
+            return CompletableResultCode.ofSuccess()
+        }
+    }
+
+    private fun runBeforeShutdown() {
+        beforeShutdown.forEach {
+            try {
+                it.run()
+            } catch (_: Exception) {
+                // one listener must not keep the others, or the shutdown, from running
+            }
+        }
+    }
 
     private fun traceStateHeader(state: io.opentelemetry.api.trace.TraceState): String {
         val parts = mutableListOf<String>()
@@ -199,6 +259,7 @@ object LogTideOpenTelemetry {
         return SdkTracerProvider.builder()
             .setResource(Resource.getDefault().merge(Resource.create(attributes.build())))
             .setSampler(LogTideSampler.create(tracesSampleRate))
+            .addSpanProcessor(openSpansProcessor())
             .addSpanProcessor(BatchSpanProcessor.builder(exporter).build())
             .build()
     }
