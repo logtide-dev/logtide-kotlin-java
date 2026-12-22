@@ -24,7 +24,7 @@ Logs lost this way are gone: the client dropped them when the server refused the
 - Bodies of the log route are no longer compressed: the server does not decompress them
 - A refused batch is reported once, with the reason of the server
 - A log outside any trace has no `trace_id`; one is no longer made up for each entry
-- Stack frames stay innermost first, the throwing line at the top, with the innermost 100 kept, also when an entry is trimmed for size. Map keys that are not strings are kept as text, byte arrays are described, integers beyond 2^53 are sent as text, and long values are cut at about 10 KiB instead of 1 KiB
+- Stack frames stay innermost first, the throwing line at the top, with the innermost 100 kept, also when an entry is trimmed for size. A chain of causes is cut at 10 levels. Map keys that are not strings are kept as text, byte arrays are described, integers beyond 2^53 are sent as text, and long values are cut at about 10 KiB instead of 1 KiB
 
 - **The SDK could crash an Android app.** While the server was unreachable, the automatic flush threw `CircuitBreakerOpenException` out of a coroutine with no handler. Sending now runs on a thread of its own and throws nothing into the application
 - **Logs were lost after a server outage.** The client sent its whole backlog in one request, discarded batches while the circuit breaker was open without counting them, and gave up a batch after 3 retries. Logs are now kept in the buffer and sent in order, at most 1000 per request

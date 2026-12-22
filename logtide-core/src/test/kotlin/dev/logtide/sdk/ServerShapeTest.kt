@@ -207,6 +207,29 @@ class ServerShapeTest {
         assertEquals(100, sent.functions().size)
     }
 
+    /** The messages of an exception and of its causes, as sent. */
+    private fun JsonObject.chain(): List<String> =
+        generateSequence(getValue("exception").jsonObject) { it["cause"]?.jsonObject }
+            .map { it.text("message")!! }
+            .toList()
+
+    @Test
+    fun `a chain of causes stops at 10 levels`() {
+        var error = IllegalStateException("e0")
+        for (i in 1..15) error = IllegalStateException("e$i", error)
+        client.error("svc", "failed", error)
+        assertEquals((15 downTo 5).map { "e$it" }, sent().single().metadata().chain())
+    }
+
+    @Test
+    fun `a chain of causes that loops is followed once`() {
+        val first = IllegalStateException("first")
+        val second = IllegalStateException("second", first)
+        first.initCause(second)
+        client.error("svc", "failed", second)
+        assertEquals(listOf("second", "first"), sent().single().metadata().chain())
+    }
+
     @Test
     fun `a refused batch is warned about once, with the reason of the server`() {
         val warnings = mutableListOf<String>()

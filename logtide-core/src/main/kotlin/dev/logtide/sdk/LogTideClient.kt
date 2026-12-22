@@ -44,6 +44,7 @@ class LogTideClient(private val options: LogTideClientOptions) {
         private const val MAX_TRACEID_LENGTH = 250
         private const val INGEST_PATH = "/api/v1/ingest"
         private const val MAX_STACK_FRAMES = 100
+        private const val MAX_CAUSES = 10
         private const val MAX_ENTRY_BYTES = 100 * 1024
         private const val MAX_VALUE = 10 * 1024
         private const val MAX_MESSAGE = 32 * 1024
@@ -637,7 +638,7 @@ class LogTideClient(private val options: LogTideClientOptions) {
 
         val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
 
-        fun serializeRecursive(current: Throwable, isRoot: Boolean): Map<String, Any?> {
+        fun serializeRecursive(current: Throwable, depth: Int): Map<String, Any?> {
             visited.add(current)
 
             val type = current::class.simpleName ?: current.javaClass.name
@@ -647,16 +648,16 @@ class LogTideClient(private val options: LogTideClientOptions) {
                 put("message", current.message?.takeIf { it.isNotBlank() } ?: type)
                 put("language", "kotlin")
                 put("stacktrace", frames(current))
-                if (isRoot) {
+                if (depth == 0) {
                     put("raw", current.stackTraceToString())
                 }
-                current.cause?.takeIf { visited.add(it) }?.let {
-                    put("cause", serializeRecursive(it, isRoot = false))
+                current.cause?.takeIf { depth < MAX_CAUSES && visited.add(it) }?.let {
+                    put("cause", serializeRecursive(it, depth + 1))
                 }
             }
         }
 
-        return serializeRecursive(error, isRoot = true)
+        return serializeRecursive(error, depth = 0)
     }
 
     private fun buildQueryParams(options: QueryOptions): Map<String, String> {
