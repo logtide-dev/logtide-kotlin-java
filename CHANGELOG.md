@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Defaults: `maxBufferSize` 20 000 (was 10 000), `maxRetries` 30 (was 3), `circuitBreakerReset` 10 s (was 30 s). New options: `maxBufferBytes`, `maxBatchBytes`, `flushTimeout`, `requestTimeout`. `circuitBreakerThreshold = 0` disables the breaker
 - A full buffer drops the oldest entry. `log` no longer throws `BufferFullException` and `flush` no longer throws `CircuitBreakerOpenException`; `flush(timeout)` returns whether everything went
-- A batch refused with 400 or 413 is split; entries over 100 KiB are trimmed; bodies over 1 MiB are compressed
+- A batch refused with 400 or 413 is split, and after two batches refused in full the following ones are sent once and dropped until one is accepted; entries over 100 KiB are trimmed; bodies over 1 MiB are compressed
 - The preset sends spans as OTLP/JSON with the same delivery rules, instead of the OpenTelemetry batch processor and exporter. `LogTideOpenTelemetry.spanMetrics()` reports them
 - The added constructor parameters of `LogTideClientOptions` need callers compiled against 0.10 to be recompiled
 

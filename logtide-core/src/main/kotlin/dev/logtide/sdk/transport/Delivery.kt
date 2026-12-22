@@ -75,9 +75,15 @@ class Delivery<T>(
 ) {
     private class Entry<T>(val seq: Long, val value: T, val bytes: Int)
 
-    private class Splits(var used: Int = 0)
+    /** What the pieces of one batch share. */
+    private class Origin(var remaining: Int) {
+        var splits = 0
+        var accepted = false
+        /** Some of it was lost for another reason than a refusal. */
+        var otherwise = false
+    }
 
-    private class Batch<T>(val entries: ArrayDeque<Entry<T>>, val splits: Splits = Splits()) {
+    private class Batch<T>(val entries: ArrayDeque<Entry<T>>, val origin: Origin = Origin(entries.size)) {
         var attempts = 0
         var abandoned = false
     }
@@ -106,6 +112,9 @@ class Delivery<T>(
     private var state = CircuitState.CLOSED
     private var attempts = 0L
     private var warned = false
+    /** Batches in a row of which the server took nothing. */
+    private var refusedInFull = 0
+    private var warnedRefusal = false
 
     private var sent = 0L
     private var dropped = 0L
@@ -286,13 +295,14 @@ class Delivery<T>(
     }
 
     private fun next(): Batch<T> {
-        val batch = front.removeFirstOrNull() ?: Batch(ArrayDeque<Entry<T>>()).also { batch ->
+        val batch = front.removeFirstOrNull() ?: ArrayDeque<Entry<T>>().let { entries ->
             var size = envelopeBytes.toLong()
-            while (batch.entries.size < limit && queue.isNotEmpty()) {
+            while (entries.size < limit && queue.isNotEmpty()) {
                 size += queue.first().bytes + 1
-                if (batch.entries.isNotEmpty() && size > options.maxBatchBytes) break
-                batch.entries.addLast(queue.removeFirst())
+                if (entries.isNotEmpty() && size > options.maxBatchBytes) break
+                entries.addLast(queue.removeFirst())
             }
+            Batch(entries)
         }
         count -= batch.entries.size
         bytes -= batch.entries.sumOf { it.bytes.toLong() }
@@ -310,6 +320,9 @@ class Delivery<T>(
         when (outcome) {
             is SendOutcome.Accepted -> {
                 answered()
+                batch.origin.accepted = true
+                refusedInFull = 0
+                warnedRefusal = false
                 sent += size - outcome.rejected
                 dropped += outcome.rejected
                 latencies.addLast(latency)
@@ -331,6 +344,7 @@ class Delivery<T>(
                 // an attempt forced while the breaker is open does not use up a retry
                 if (!whileOpen) batch.attempts++
                 if (batch.attempts > options.maxRetries) {
+                    batch.origin.otherwise = true
                     dropped += size
                 } else {
                     retries++
@@ -343,17 +357,25 @@ class Delivery<T>(
             SendOutcome.Refused -> {
                 errors++
                 answered()
-                if (size > 1 && batch.splits.used < MAX_SPLITS) {
-                    batch.splits.used++
+                // after two batches refused in full, the next ones are tried once
+                val giveUp = refusedInFull >= 2
+                if (!giveUp && size > 1 && batch.origin.splits < MAX_SPLITS) {
+                    batch.origin.splits++
                     val half = (size + 1) / 2
-                    putBack(Batch(ArrayDeque(batch.entries.subList(half, size)), batch.splits))
-                    putBack(Batch(ArrayDeque(batch.entries.subList(0, half)), batch.splits))
+                    putBack(Batch(ArrayDeque(batch.entries.subList(half, size)), batch.origin))
+                    putBack(Batch(ArrayDeque(batch.entries.subList(0, half)), batch.origin))
                     drainUntil = lastSeq
                 } else {
                     dropped += size
+                    refused(batch.origin, size)
+                    if (giveUp && !warnedRefusal) {
+                        warnedRefusal = true
+                        onWarning("the server refuses everything: batches are dropped until it accepts one")
+                    }
                 }
             }
             is SendOutcome.Rejected -> {
+                batch.origin.otherwise = true
                 errors++
                 dropped += size
                 if ((outcome.status == 401 || outcome.status == 403) && !warned) {
@@ -362,6 +384,12 @@ class Delivery<T>(
                 }
             }
         }
+    }
+
+    /** [size] entries of [origin] are gone for good because the server would not take them. */
+    private fun refused(origin: Origin, size: Int) {
+        origin.remaining -= size
+        if (origin.remaining <= 0 && !origin.accepted && !origin.otherwise) refusedInFull++
     }
 
     /** The server answered: it is not down. */
@@ -377,6 +405,7 @@ class Delivery<T>(
         while (count > options.maxBufferSize || bytes > options.maxBufferBytes) {
             val batch = front.firstOrNull()
             val oldest = if (batch != null) {
+                batch.origin.otherwise = true
                 batch.entries.removeFirst().also { if (batch.entries.isEmpty()) front.removeFirst() }
             } else {
                 queue.removeFirst()

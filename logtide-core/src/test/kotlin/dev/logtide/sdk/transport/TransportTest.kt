@@ -150,10 +150,11 @@ class TransportTest {
     @Test
     fun `T06 a server that refuses everything costs a bounded number of requests`() {
         answer = { MockResponse().setResponseCode(400) }
-        val client = client { batchSize = 1000 }
+        val client = client()
         client.send(1000)
         client.flushed()
-        assertTrue(bodies.size < 150, "${bodies.size}")
+        // at the default batch size: two batches split in full, then one request each
+        assertTrue(bodies.size <= 2 * 129 + 8, "${bodies.size}")
         assertEquals(1000, client.getMetrics().logsDropped)
     }
 
