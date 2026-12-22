@@ -129,11 +129,15 @@ runBlocking {
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `maxBufferSize` | `Int` | `10000` | Max logs in buffer (prevents memory leak) |
-| `maxRetries` | `Int` | `3` | Max retry attempts on failure |
-| `retryDelay` | `Duration` | `1.seconds` | Initial retry delay (exponential backoff) |
-| `circuitBreakerThreshold` | `Int` | `5` | Failures before opening circuit |
-| `circuitBreakerReset` | `Duration` | `30.seconds` | Time before retrying after circuit opens |
+| `maxBufferSize` | `Int` | `20000` | Most logs held while they cannot be sent |
+| `maxBufferBytes` | `Long` | 16 MiB | The same limit, in bytes |
+| `maxBatchBytes` | `Int` | 5 MiB | Most bytes in one request |
+| `maxRetries` | `Int` | `30` | Retries of one batch, about five minutes of outage |
+| `retryDelay` | `Duration` | `1.seconds` | First pause, doubling up to 10 seconds; `Retry-After` wins |
+| `circuitBreakerThreshold` | `Int` | `5` | Failures before opening the circuit, `0` disables it |
+| `circuitBreakerReset` | `Duration` | `10.seconds` | Time before retrying after the circuit opens |
+| `requestTimeout` | `Duration` | `30.seconds` | Time given to one request |
+| `flushTimeout` | `Duration` | `10.seconds` | Longest wait of `flush` and `close` |
 | `enableMetrics` | `Boolean` | `true` | Track internal metrics |
 | `debug` | `Boolean` | `false` | Enable debug logging to console |
 | `globalMetadata` | `Map<String, Any>` | `emptyMap()` | Metadata added to all logs |
@@ -177,6 +181,24 @@ val client = LogTideClient(
     )
 )
 ```
+
+---
+
+## Delivery
+
+Logging never blocks on the network. A background thread sends one request at a time, oldest first,
+with at most 1000 logs each. While the server is unreachable or answers 408, 429 or 5xx, logs stay
+in the buffer and are sent when it comes back. When the buffer is full the oldest are dropped and
+counted in `logsDropped`; logging never throws. A batch refused with 400 or 413 is split, so that
+only the entries the server will not take are lost.
+
+`flush()` waits up to `flushTimeout`, and `flush(timeout)` tells you whether everything went.
+Cancelling the coroutine stops the wait, not the delivery. `close()` flushes, then counts what is
+left as dropped; the same happens, best effort, when the JVM exits. Spans exported by the preset
+follow the same rules.
+
+The buffer is in memory. On Android shutdown hooks do not run and a killed process loses what was
+not sent: call `flush()` when the app goes to the background.
 
 ---
 

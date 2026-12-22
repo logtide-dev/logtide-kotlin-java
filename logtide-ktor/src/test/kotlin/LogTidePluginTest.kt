@@ -545,7 +545,7 @@ class LogTidePluginTest {
         assertTrue(config.skipPaths.isEmpty())
         assertEquals(100, config.clientOptions.batchSize)
         assertEquals(5.seconds, config.clientOptions.flushInterval)
-        assertEquals(10000, config.clientOptions.maxBufferSize)
+        assertEquals(20000, config.clientOptions.maxBufferSize)
         assertTrue(config.clientOptions.enableMetrics)
         assertFalse(config.clientOptions.debug)
         assertTrue(config.clientOptions.globalMetadata.isEmpty())

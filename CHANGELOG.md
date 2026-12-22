@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.11.0] - 2026-12-22
 
+### Fixed
+
+- **Logs were lost after a server outage.** The client sent its whole backlog in one request, discarded batches while the circuit breaker was open without counting them, and gave up a batch after 3 retries. Logs are now kept in the buffer and sent in order, at most 1000 per request
+- The automatic flush threw `CircuitBreakerOpenException` out of a coroutine with no handler, which ends an Android app
+- One value that could not be serialised (a cycle, a failing `toString`) lost the whole batch
+- A full buffer threw `BufferFullException` into the application
+- A request to a server that never answered had no overall timeout
+
+### Changed
+
+- Defaults: `maxBufferSize` 20 000 (was 10 000), `maxRetries` 30 (was 3), `circuitBreakerReset` 10 s (was 30 s). New options: `maxBufferBytes`, `maxBatchBytes`, `flushTimeout`, `requestTimeout`. `circuitBreakerThreshold = 0` disables the breaker
+- A full buffer drops the oldest entry. `log` no longer throws `BufferFullException` and `flush` no longer throws `CircuitBreakerOpenException`; `flush(timeout)` returns whether everything went
+- A batch refused with 400 or 413 is split; entries over 100 KiB are trimmed; bodies over 1 MiB are compressed
+- The preset sends spans as OTLP/JSON with the same delivery rules, instead of the OpenTelemetry batch processor and exporter. `LogTideOpenTelemetry.spanMetrics()` reports them
+- The added constructor parameters of `LogTideClientOptions` need callers compiled against 0.10 to be recompiled
+
 ### Added
 
 - **New module `logtide-ai`**: records calls to language models as spans with the OpenTelemetry GenAI attributes (model, token usage with cached tokens, finish reasons, conversation id, error type). Needs the preset of `logtide-otel`; without it the wrapped clients record nothing
