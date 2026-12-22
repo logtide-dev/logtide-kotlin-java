@@ -10,6 +10,8 @@ data class AiOptions @JvmOverloads constructor(
     val conversationId: String? = null,
     /** Replaces `gen_ai.provider.name`, for compatible providers. */
     val provider: String? = null,
+    /** Leave on the OpenTelemetry spans the client makes itself: its calls are then counted twice. */
+    val keepClientTelemetry: Boolean = false,
 )
 
 /** One piece of a message, in the OpenTelemetry GenAI shape. */

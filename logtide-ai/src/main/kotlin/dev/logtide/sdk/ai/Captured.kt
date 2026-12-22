@@ -9,21 +9,30 @@ import io.opentelemetry.api.trace.TraceState
 import io.opentelemetry.context.Context
 
 /** What a call takes from where the application made it. */
-internal class Captured(val conversationId: String?, val parent: Context?) {
+internal class Captured(private val conversation: Conversation?, val parent: Context?) {
 
-    val isEmpty: Boolean get() = conversationId == null && parent == null
+    val conversationId: String? get() = conversation?.id
 
-    /** What was captured wins; the rest comes from [later]. */
-    fun or(later: Captured) = Captured(conversationId ?: later.conversationId, parent ?: later.parent)
+    val isEmpty: Boolean get() = conversation == null && parent == null
+
+    /** What of this is still going on: an open conversation, a span that has not ended. */
+    fun stillOpen() = Captured(
+        conversation?.takeIf { it.open },
+        parent?.takeIf { Span.fromContext(it).isRecording },
+    )
+
+    fun withConversationId(id: String?) = Captured(id?.let(::Conversation), parent)
 
     companion object {
+
+        val EMPTY = Captured(null, null)
 
         /** The given scope, else the active span, else the current scope's span, else nothing. */
         fun now(scope: Scope? = null): Captured {
             val parent = scope?.let(::remote)
                 ?: Context.current().takeIf { Span.fromContext(it).spanContext.isValid }
                 ?: ScopeContext.currentOrNull()?.let(::remote)
-            return Captured(conversation.get(), parent)
+            return Captured(dev.logtide.sdk.ai.conversation.get(), parent)
         }
 
         private fun remote(scope: Scope): Context? {

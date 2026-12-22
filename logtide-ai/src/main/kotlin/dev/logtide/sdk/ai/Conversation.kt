@@ -8,11 +8,23 @@ import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.withContext
 import java.util.function.Supplier
 
-internal val conversation = ThreadLocal<String?>()
+/** One `withConversation` block: [open] until it ends. */
+internal class Conversation(val id: String) {
+    @Volatile
+    var open = true
+}
+
+internal val conversation = ThreadLocal<Conversation?>()
 
 /** A conversation id set on this thread until [close]. See [openConversation]. */
-class ConversationScope internal constructor(private val previous: String?) : AutoCloseable {
-    override fun close() = conversation.set(previous)
+class ConversationScope internal constructor(
+    private val own: Conversation,
+    private val previous: Conversation?,
+) : AutoCloseable {
+    override fun close() {
+        own.open = false
+        conversation.set(previous)
+    }
 }
 
 /**
@@ -20,8 +32,9 @@ class ConversationScope internal constructor(private val previous: String?) : Au
  * thread until the returned scope is closed (try-with-resources in Java).
  */
 fun openConversation(id: String): ConversationScope {
-    val scope = ConversationScope(conversation.get())
-    conversation.set(id)
+    val own = Conversation(id)
+    val scope = ConversationScope(own, conversation.get())
+    conversation.set(own)
     return scope
 }
 
@@ -39,5 +52,11 @@ fun <T> withConversation(id: String, block: Supplier<T>): T = openConversation(i
 fun withConversation(id: String, block: Runnable): Unit = openConversation(id).use { block.run() }
 
 /** Coroutine variant of [withConversation]: the id follows the coroutine and its children. */
-suspend fun <T> withConversationSuspend(id: String, block: suspend CoroutineScope.() -> T): T =
-    withContext(conversation.asContextElement(id), block)
+suspend fun <T> withConversationSuspend(id: String, block: suspend CoroutineScope.() -> T): T {
+    val own = Conversation(id)
+    try {
+        return withContext(conversation.asContextElement(own), block)
+    } finally {
+        own.open = false
+    }
+}

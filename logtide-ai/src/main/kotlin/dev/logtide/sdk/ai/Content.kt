@@ -47,26 +47,64 @@ internal object Content {
 
     private fun norm(name: String) = name.lowercase().replace("_", "").replace("-", "")
 
+    /** Any value as the JSON it stands for; what cannot be read is named, never printed. */
     fun toJson(value: Any?, depth: Int = 0): JsonElement = when {
         depth > MAX_DEPTH -> JsonPrimitive("[too deep]")
         value == null -> JsonNull
+        else -> attempt { convert(value, depth) } ?: JsonPrimitive("[unreadable ${value.javaClass.simpleName}]")
+    }
+
+    private fun convert(value: Any, depth: Int): JsonElement? = when {
         value is JsonElement -> value
-        value is String -> JsonPrimitive(value)
+        value is CharSequence || value is Char -> JsonPrimitive(value.toString())
         value is Number -> JsonPrimitive(value)
         value is Boolean -> JsonPrimitive(value)
+        value is Enum<*> -> JsonPrimitive(value.name)
+        value is java.time.temporal.TemporalAccessor || value is java.util.UUID -> JsonPrimitive(value.toString())
+        // a link or a file, not its text
+        value is java.net.URI || value is java.net.URL -> jsonObject("type" to JsonPrimitive("uri"))
+        value is java.io.File || value is java.nio.file.Path -> jsonObject("type" to JsonPrimitive("file"))
+        value is java.util.Optional<*> -> toJson(value.orElse(null), depth + 1)
         value is AiPart -> JsonObject(
             buildMap {
                 put("type", JsonPrimitive(value.type))
                 value.fields.forEach { (k, v) -> if (v != null) put(k, toJson(v, depth + 1)) }
             }
         )
+        // Jackson's tree and the clients' own values: recognised by name, both are optional
+        isA(value, "com.fasterxml.jackson.databind.JsonNode") -> parseJson(value.toString())
+        providerOf(value) != null -> serialised(value, providerOf(value))
         value is Map<*, *> -> JsonObject(value.entries.associate { it.key.toString() to toJson(it.value, depth + 1) })
         value is Iterable<*> -> JsonArray(value.map { toJson(it, depth + 1) })
         value is Array<*> -> JsonArray(value.map { toJson(it, depth + 1) })
         value is ByteArray -> JsonObject(
             mapOf("type" to JsonPrimitive("blob"), "size" to JsonPrimitive(value.size))
         )
-        else -> JsonPrimitive(value.toString())
+        value.javaClass.isRecord -> JsonObject(
+            value.javaClass.recordComponents.associate {
+                it.name to toJson(it.accessor.apply { isAccessible = true }.invoke(value), depth + 1)
+            }
+        )
+        else -> serialised(value, null)
+    }
+
+    private fun isA(value: Any, name: String) =
+        generateSequence<Class<*>>(value.javaClass) { it.superclass }.any { it.name == name }
+
+    private fun providerOf(value: Any): String? =
+        listOf("com.openai", "com.anthropic").firstOrNull { value.javaClass.name.startsWith("$it.") }
+
+    /** Through Jackson when the application has it: the client's own mapper for its classes. */
+    private fun serialised(value: Any, provider: String?): JsonElement? = attempt {
+        val loader = value.javaClass.classLoader ?: Content::class.java.classLoader
+        val mapper = if (provider != null) {
+            Class.forName("$provider.core.ObjectMappers", true, loader).getMethod("jsonMapper").invoke(null)
+        } else {
+            Class.forName("com.fasterxml.jackson.databind.ObjectMapper", true, Content::class.java.classLoader)
+                .getConstructor().newInstance()
+        }
+        val write = mapper.javaClass.getMethod("writeValueAsString", Any::class.java)
+        parseJson(write.invoke(mapper, value) as String)
     }
 
     private fun base64Size(data: String) = data.trimEnd('=').length * 3L / 4
@@ -111,7 +149,9 @@ internal object Content {
         if (parts) {
             val typed = names.keys.any { it in TYPE_KEYS }
             val isFile = (type in FILE_TYPES && names.keys.any { it in FILE_KEYS }) ||
-                (typed && names.keys.any { it in BYTE_KEYS || it == "uri" || it == "url" || it == "fileuri" })
+                (typed && names.keys.any { it in BYTE_KEYS || it == "uri" || it == "url" || it == "fileuri" }) ||
+                // a resource embedded in an MCP tool result, with or without a type
+                ("uri" in names && ("text" in names || "blob" in names))
             if (isFile) return reduce(value)
         }
         val linkPart = parts && type != null &&
@@ -158,9 +198,9 @@ internal object Content {
                     val match = DATA_URL.find(text) ?: continue
                     mimeType = mimeType ?: match.groupValues[1].takeIf { it.isNotEmpty() }
                     size = base64Size(match.groupValues[2])
-                } else if (name in BYTE_KEYS) {
+                } else if (name in BYTE_KEYS || (name == "text" && holder.keys.any { norm(it) == "uri" })) {
                     // the `data` of a text source is the text itself, not base64
-                    size = if (isText) text.toByteArray().size.toLong() else base64Size(text)
+                    size = if (isText || name == "text") text.toByteArray().size.toLong() else base64Size(text)
                 }
             }
         }

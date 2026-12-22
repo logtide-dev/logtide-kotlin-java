@@ -3,41 +3,50 @@ package dev.logtide.sdk.ai
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Consumer
 
 /**
- * A thin proxy over the client interfaces. The recording itself happens at the
- * transport, which some calls reach later and on another thread: helpers that
- * send lazily and every asynchronous call. The proxy takes the conversation and
- * the parent span when the application makes such a call, and sends it through
- * a copy of the client bound to them.
+ * The recording happens at the transport, which asynchronous calls and lazy
+ * helpers reach later and on other threads. A wrapped client therefore takes the
+ * conversation and the parent span when the application calls it, and sends the
+ * call through a copy bound to them.
+ *
+ * Synchronous clients are delegating classes, so that everything they throw
+ * reaches the caller as it is. Asynchronous ones, which only return futures, are
+ * proxies over their interfaces.
  */
-internal class Wrapper(
-    /** The application's client, never modified. */
-    private val raw: Any,
-    private val type: Class<*>,
-    /** A copy of a client that records its calls, bound to what was captured. */
-    private val record: (client: Any, captured: Captured?) -> Any,
-    private val packages: List<String>,
+internal class Binding(
+    /** Package of the client, whose `client` and `services` interfaces are followed. */
+    private val library: String,
+    /** Make the client built by this builder record its calls, taking their context from [Source]. */
+    private val install: (builder: Any, source: Source) -> Unit,
+    /** The delegating class of a synchronous client. */
+    private val view: (client: Any, binding: Binding) -> Any,
+    /** Tell [Abort] when the caller gives up on what a call returned, where the client does not. */
+    private val watch: ((result: Any, abort: Abort) -> Unit)? = null,
 ) {
 
-    private class Step(val method: Method, val args: Array<Any?>)
+    /** A copy of a client or service that records with [source]; `withOptions` never changes the original. */
+    fun rebind(service: Any, source: Source): Any =
+        call(service, withOptions(service), arrayOf(Consumer<Any> { install(it, source) }))!!
 
-    fun build(): Any = proxy(type, record(raw, null), emptyList(), isAsync(type))
+    /** A synchronous [client] that records. */
+    fun sync(client: Any): Any = view(rebind(client, Source.AtSend), this)
 
-    private fun isAsync(type: Class<*>) = type.simpleName.endsWith("Async") || ".async." in type.name
+    /** An asynchronous client or service that records, seen as [type]. */
+    fun async(service: Any, type: Class<*>): Any =
+        proxy(type, rebind(service, Source.Fixed(Captured.EMPTY)))
 
-    private fun proxy(type: Class<*>, target: Any, path: List<Step>, async: Boolean): Any =
-        Proxy.newProxyInstance(type.classLoader, arrayOf(type), Handler(target, path, async))
+    private fun proxy(type: Class<*>, target: Any): Any =
+        Proxy.newProxyInstance(type.classLoader, arrayOf(type), Handler(target))
 
-    private inner class Handler(
-        private val target: Any,
-        private val path: List<Step>,
-        private val async: Boolean,
-    ) : InvocationHandler {
+    private inner class Handler(private val target: Any) : InvocationHandler {
 
-        val wrapper: Wrapper get() = this@Wrapper
+        /** The services already handed out, so that each is one object. */
+        private val services = ConcurrentHashMap<Method, Any>()
 
         override fun invoke(proxy: Any, method: Method, args: Array<Any?>?): Any? {
             val arguments = args ?: emptyArray()
@@ -45,60 +54,37 @@ internal class Wrapper(
                 method.name == "equals" && arguments.size == 1 -> return proxy === arguments[0]
                 method.name == "hashCode" && arguments.isEmpty() -> return System.identityHashCode(proxy)
                 method.name == "toString" && arguments.isEmpty() -> return target.toString()
-                method.name == "withOptions" && arguments.size == 1 -> return derive(arguments)
+                // the caller's modifier runs once; recording is installed again over its result
+                method.name == "withOptions" && arguments.size == 1 ->
+                    return async(call(target, method, arguments)!!, method.returnType)
+                method.name == "close" -> return call(target, method, arguments)
             }
-            val returns = method.returnType
-            if (arguments.isEmpty() && returns.isInterface && isService(returns)) {
+            if (arguments.isEmpty() && method.returnType.isInterface && method.returnType.name.startsWith("$library.")) {
+                services[method]?.let { return it }
                 val child = call(target, method, arguments) ?: return null
-                val nowAsync = if (method.name == "async") true else if (method.name == "sync") false else async
-                // a synchronous client is only followed to `async()` and where a lazy helper can be reached
-                val client = packages.first() in returns.name
-                if (!nowAsync && !client && !leadsToLazyHelper(returns)) return child
-                return proxy(returns, child, path + Step(method, arguments), nowAsync)
+                val wrapped = if (method.name == "sync") sync(child) else proxy(method.returnType, child)
+                return services.putIfAbsent(method, wrapped) ?: wrapped
             }
-            if ((async && method.name != "close") || method.name in LAZY) {
-                val captured = attempt { Captured.now().takeUnless { it.isEmpty } }
-                if (captured != null) {
-                    attempt { bound(captured) }?.let { return call(it, method, arguments) }
-                }
+            val now = attempt { Captured.now() } ?: Captured.EMPTY
+            var abort: Abort? = null
+            val source = when {
+                method.name == "thread" -> Source.AtEachSend(now)
+                method.name == "toolRunner" -> Source.Fixed(now)
+                watch != null && method.name.startsWith("create") -> Abort().let { abort = it; Source.Fixed(now, it) }
+                !now.isEmpty -> Source.Fixed(now)
+                else -> null
             }
-            return call(target, method, arguments)
-        }
-
-        private fun isService(type: Class<*>) = packages.any { type.name.startsWith(it) }
-
-        private fun leadsToLazyHelper(type: Class<*>): Boolean =
-            type.methods.any { it.name in LAZY } ||
-                type.methods.any {
-                    it.parameterCount == 0 && (it.name == "beta" || it.name == "messages") && it.returnType.isInterface &&
-                        leadsToLazyHelper(it.returnType)
-                }
-
-        /** The same service on a copy of the client bound to [captured]. */
-        private fun bound(captured: Captured): Any =
-            path.fold(record(raw, captured)) { service, step -> call(service, step.method, step.args)!! }
-
-        /** `withOptions` of the client or of one of its services. */
-        private fun derive(args: Array<Any?>): Any {
-            @Suppress("UNCHECKED_CAST")
-            val modifier = args[0] as Consumer<Any?>
-            if (path.isEmpty()) {
-                return Wrapper(call(raw, withOptions(raw), args)!!, type, record, packages).build()
-            }
-            val service = withOptions(target)
-            val step = Step(service, arrayOf<Any?>(modifier))
-            val declared = path.last().method.returnType
-            return proxy(declared, call(target, service, step.args)!!, path + step, async)
+            val bound = source?.let { attempt { rebind(target, it) } } ?: target
+            val result = call(bound, method, arguments)
+            val given = abort
+            if (given != null && result != null) safe { watch?.invoke(result, given) }
+            return result
         }
     }
 
-    private fun withOptions(client: Any): Method = interfaceMethod(client, "withOptions", 1)
-
-    /** The method as declared by a public interface of [client]: its class may not be public. */
-    private fun interfaceMethod(client: Any, name: String, parameters: Int): Method =
-        interfaces(client.javaClass).firstNotNullOf { type ->
-            type.methods.firstOrNull { it.name == name && it.parameterCount == parameters }
-        }
+    private fun withOptions(service: Any): Method = interfaces(service.javaClass).firstNotNullOf { type ->
+        type.methods.firstOrNull { it.name == "withOptions" && it.parameterCount == 1 }
+    }
 
     private fun interfaces(type: Class<*>): Sequence<Class<*>> = sequence {
         var current: Class<*>? = type
@@ -116,10 +102,45 @@ internal class Wrapper(
     }
 
     companion object {
-        /** Helpers that send their requests after the call that creates them. */
-        private val LAZY = setOf("toolRunner", "thread")
+        fun isWrapped(client: Any): Boolean = client is Wrapped ||
+            (Proxy.isProxyClass(client.javaClass) && Proxy.getInvocationHandler(client).javaClass == handlerClass)
 
-        fun isWrapped(client: Any): Boolean =
-            Proxy.isProxyClass(client.javaClass) && Proxy.getInvocationHandler(client) is Handler
+        private val handlerClass = Handler::class.java
+    }
+}
+
+/** A client that already records. */
+internal interface Wrapped
+
+/**
+ * [view] if it implements all of [type], else [client]. A newer library may have
+ * methods the delegating class does not know: calling one must not fail.
+ */
+internal inline fun <reified T : Any> complete(view: T, client: T): T {
+    val missing = T::class.java.methods.any { method ->
+        !Modifier.isStatic(method.modifiers) &&
+            Modifier.isAbstract(view.javaClass.getMethod(method.name, *method.parameterTypes).modifiers)
+    }
+    return if (missing) client else view
+}
+
+internal fun notInstalled(library: String, error: Throwable) {
+    System.getLogger("dev.logtide.sdk.ai").log(
+        System.Logger.Level.WARNING,
+        "LogTide could not wrap this $library client (${error.javaClass.name}): its calls are not recorded",
+    )
+}
+
+/** [wrapped], or [client] itself when the recording cannot be installed. */
+internal fun <T : Any> wrapping(library: String, client: T, type: Class<T>, wrapped: () -> Any): T {
+    if (Binding.isWrapped(client)) return client
+    return try {
+        type.cast(wrapped())
+    } catch (e: Exception) {
+        notInstalled(library, e)
+        client
+    } catch (e: LinkageError) {
+        notInstalled(library, e)
+        client
     }
 }

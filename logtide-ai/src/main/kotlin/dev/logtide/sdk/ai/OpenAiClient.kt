@@ -6,6 +6,7 @@ import com.openai.client.OpenAIClient
 import com.openai.client.OpenAIClientAsync
 import com.openai.core.ClientOptions
 import com.openai.core.RequestOptions
+import com.openai.core.http.AsyncStreamResponse
 import com.openai.core.http.Headers
 import com.openai.core.http.HttpClient
 import com.openai.core.http.HttpMethod
@@ -14,7 +15,10 @@ import com.openai.core.http.HttpResponse
 import com.openai.core.http.WebSocketClient
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeoutException
+import java.util.function.Consumer
 
 /**
  * A client that behaves like [client] and records its model calls. The original
@@ -22,50 +26,57 @@ import java.util.concurrent.CompletableFuture
  */
 @JvmOverloads
 fun wrapOpenAI(client: OpenAIClient, options: AiOptions = AiOptions()): OpenAIClient =
-    wrap(client, OpenAIClient::class.java) { raw, captured ->
-        (raw as OpenAIClient).withOptions { install(it, options, captured) }
-    }
+    wrapping("openai-java", client, OpenAIClient::class.java) { binding(options).sync(client) }
 
 /** [wrapOpenAI] for the asynchronous client. */
 @JvmOverloads
 fun wrapOpenAI(client: OpenAIClientAsync, options: AiOptions = AiOptions()): OpenAIClientAsync =
-    wrap(client, OpenAIClientAsync::class.java) { raw, captured ->
-        (raw as OpenAIClientAsync).withOptions { install(it, options, captured) }
+    wrapping("openai-java", client, OpenAIClientAsync::class.java) {
+        binding(options).async(client, OpenAIClientAsync::class.java)
     }
 
 private val openAi = Provider("openai", ::openAiEndpoint, "OpenAI")
 
-private inline fun <reified T : Any> wrap(
-    client: T,
-    type: Class<T>,
-    noinline record: (Any, Captured?) -> Any,
-): T {
-    if (Wrapper.isWrapped(client)) return client
-    return try {
-        type.cast(Wrapper(client, type, record, listOf("com.openai.client.", "com.openai.services.")).build())
-    } catch (e: Exception) {
-        notInstalled("openai-java", e)
-        client
-    } catch (e: LinkageError) {
-        notInstalled("openai-java", e)
-        client
+private fun binding(options: AiOptions) = Binding(
+    library = "com.openai",
+    install = { builder, source -> install(builder as ClientOptions.Builder, Recorder(openAi, options, source)) },
+    view = { client, binding -> complete<OpenAIClient>(SyncOpenAI(client as OpenAIClient, binding), client) },
+    watch = ::watchAbort,
+)
+
+private class SyncOpenAI(private val target: OpenAIClient, private val binding: Binding) :
+    OpenAIClient by target, Wrapped {
+
+    private val asyncView by lazy {
+        binding.async(target.async(), OpenAIClientAsync::class.java) as OpenAIClientAsync
+    }
+
+    override fun async(): OpenAIClientAsync = asyncView
+
+    override fun withOptions(modifier: Consumer<ClientOptions.Builder>): OpenAIClient =
+        binding.sync(target.withOptions(modifier)) as OpenAIClient
+}
+
+/**
+ * Cancelling the future of a call, or closing a stream that has not opened, does
+ * not reach the transport: the client only drops the answer when it comes.
+ */
+private fun watchAbort(result: Any, abort: Abort) {
+    when (result) {
+        is CompletableFuture<*> -> result.whenComplete { _, error ->
+            if (error is CancellationException || error is TimeoutException) abort.abort()
+        }
+        // completes when the stream is closed, and after one that was read to its end
+        is AsyncStreamResponse<*> -> result.onCompleteFuture().whenComplete { _, _ -> abort.abort() }
     }
 }
 
-internal fun notInstalled(library: String, error: Throwable) {
-    System.getLogger("dev.logtide.sdk.ai").log(
-        System.Logger.Level.WARNING,
-        "LogTide could not wrap this $library client (${error.javaClass.name}): its calls are not recorded",
-    )
-}
-
 /** The transport of the client has no public accessor: it is read from the builder's field. */
-private fun install(builder: ClientOptions.Builder, options: AiOptions, captured: Captured?) {
+private fun install(builder: ClientOptions.Builder, recorder: Recorder) {
     val field = builder.javaClass.getDeclaredField("httpClient").apply { isAccessible = true }
     var transport = field.get(builder) as HttpClient
-    // a client wrapped before and taken apart again is not recorded twice
-    if (transport is OpenAiTransport) transport = transport.delegate
-    val recorder = Recorder(openAi, options, captured)
+    // a copy replaces the recorder it inherited: a request is recorded once
+    while (true) transport = (transport as? Replaceable)?.original ?: break
     val recording = OpenAiTransport(transport, recorder)
     // set on the field: the setter would add an owner that closes the shared transport
     // older clients have no WebSocket interface: that must not stop the recording
@@ -73,12 +84,24 @@ private fun install(builder: ClientOptions.Builder, options: AiOptions, captured
 }
 
 private fun sockets(recording: HttpClient, transport: HttpClient): HttpClient? =
-    if (transport is WebSocketClient) OpenAiSocketTransport(recording, transport) else null
+    if (transport is WebSocketClient) OpenAiSocketTransport(recording, transport, transport) else null
 
-private class OpenAiSocketTransport(http: HttpClient, sockets: WebSocketClient) :
-    HttpClient by http, WebSocketClient by sockets
+/** A transport of ours over the client's [original] one. */
+private interface Replaceable {
+    val original: HttpClient
+}
 
-private class OpenAiTransport(val delegate: HttpClient, private val recorder: Recorder) : HttpClient {
+private class OpenAiSocketTransport(
+    http: HttpClient,
+    override val original: HttpClient,
+    sockets: WebSocketClient,
+) : HttpClient by http, WebSocketClient by sockets, Replaceable
+
+private class OpenAiTransport(private val delegate: HttpClient, private val recorder: Recorder) :
+    HttpClient, Replaceable {
+
+    override val original: HttpClient get() = delegate
+
 
     private fun begin(request: HttpRequest): Exchange? = attempt {
         recorder.begin(
@@ -111,7 +134,6 @@ private class OpenAiTransport(val delegate: HttpClient, private val recorder: Re
 
     override fun executeAsync(request: HttpRequest, requestOptions: RequestOptions): CompletableFuture<HttpResponse> {
         val exchange = begin(request) ?: return delegate.executeAsync(request, requestOptions)
-        safe { exchange.aborted = cancellation(requestOptions) }
         val transport = try {
             delegate.executeAsync(request, requestOptions)
         } catch (e: Throwable) {
@@ -141,19 +163,6 @@ private class OpenAiTransport(val delegate: HttpClient, private val recorder: Re
     }
 
     override fun close() = delegate.close()
-
-    /**
-     * Cancelling the future of an asynchronous call does not reach the
-     * transport: the client only notes it and drops the answer when it comes.
-     * The note has no public accessor.
-     */
-    private fun cancellation(options: RequestOptions): () -> Boolean {
-        val note = RequestOptions::class.java.getDeclaredField("retryCancellation")
-            .apply { isAccessible = true }
-            .get(options) ?: return { false }
-        val cancelled = note.javaClass.getMethod("getCancelled").apply { isAccessible = true }
-        return { attempt { cancelled.invoke(note) as? Boolean } == true }
-    }
 }
 
 // no `by` delegation: the interface's own default methods must read the watched body
@@ -169,6 +178,7 @@ private class OpenAiResponse(private val response: HttpResponse, private val exc
     override fun body(): InputStream = watched
 
     override fun close() {
+        exchange.closing()
         try {
             response.close()
         } finally {

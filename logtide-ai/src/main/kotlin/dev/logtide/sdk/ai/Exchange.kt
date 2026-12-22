@@ -1,10 +1,12 @@
 package dev.logtide.sdk.ai
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.time.Instant
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletionException
 
@@ -28,12 +30,52 @@ internal class Provider(
     }
 }
 
+/** Where the requests of a client take their conversation and parent from. */
+internal sealed class Source {
+    /** The thread that sends: a synchronous client. */
+    object AtSend : Source()
+
+    /** What was there when the application made the call, even nothing. */
+    class Fixed(val captured: Captured, val abort: Abort? = null) : Source()
+
+    /** An object made to send many times: each send, else where it was made while that goes on. */
+    class AtEachSend(val creation: Captured) : Source()
+
+    fun captured(): Captured = when (this) {
+        AtSend -> atSend()
+        is Fixed -> captured
+        is AtEachSend -> atSend().takeUnless { it.isEmpty } ?: creation.stillOpen()
+    }
+
+    private fun atSend() = submitted.get() ?: Captured.now()
+}
+
+/** What was there when a task was handed to the executor that now sends the request. */
+internal val submitted = ThreadLocal<Captured?>()
+
+/** The application gave up on a call, maybe before the request existed. */
+internal class Abort {
+    private var aborted = false
+    private var exchange: Exchange? = null
+
+    @Synchronized
+    fun attach(next: Exchange) {
+        exchange = next
+        if (aborted) next.cancelled()
+    }
+
+    @Synchronized
+    fun abort() {
+        aborted = true
+        exchange?.cancelled()
+    }
+}
+
 /** Records the requests of one wrapped client, at its transport. */
 internal class Recorder(
     private val provider: Provider,
     private val options: AiOptions,
-    /** Where the application called the client helper; null to read it where the request leaves. */
-    private val captured: Captured?,
+    private val source: Source,
 ) {
 
     /** Starts the span of a request, or returns null when it is not a model call. */
@@ -46,7 +88,7 @@ internal class Recorder(
         if (!post || !sdkReady()) return@attempt null
         val endpoint = provider.endpoint(path) ?: return@attempt null
         val request = attempt { body()?.let { parseJson(it.decodeToString()).obj } }
-        val context = captured?.or(Captured.now()) ?: Captured.now()
+        val context = source.captured()
         val conversationId = context.conversationId ?: options.conversationId
             ?: request.text("conversation") ?: request.obj("conversation").text("id")
         val content = if (options.captureContent) attempt { request?.let(endpoint.request) } else null
@@ -59,10 +101,13 @@ internal class Recorder(
                 systemInstructions = content?.first,
                 inputMessages = content?.second,
             ),
-            Captured(conversationId, context.parent),
+            context.withConversationId(conversationId),
         ) ?: return@attempt null
         safe { retries().takeIf { it > 0 }?.let { call.set("http.request.resend_count", it.toLong()) } }
-        Exchange(provider, endpoint, call, streaming = request?.get("stream")?.toString() == "true")
+        val exchange = Exchange(provider, endpoint, call, streaming = request?.get("stream")?.toString() == "true")
+        call.finisher = exchange::finish
+        (source as? Source.Fixed)?.abort?.attach(exchange)
+        exchange
     }
 }
 
@@ -80,9 +125,16 @@ internal class Exchange(
 ) {
     private var done = false
     private var status = 0
+    private var broken = false
+    private var lastByte: Instant? = null
 
-    /** Whether the application gave up on the call, where the client only notes it. */
-    var aborted: () -> Boolean = { false }
+    @Volatile
+    private var closing = false
+
+    /** The caller is closing the response: a read in progress may now fail. */
+    fun closing() {
+        closing = true
+    }
 
     // what was read of the response
     private var collector: Collector? = null
@@ -112,10 +164,12 @@ internal class Exchange(
     @Synchronized
     fun failed(error: Throwable) {
         if (done) return
+        if (closing && streaming) return finish()
         var cause = error
         while (cause is CompletionException) cause = cause.cause ?: break
         if (cause is CancellationException) return cancelled()
         if (status >= 400) return finish()
+        broken = true
         safe {
             val type = if (cause is IOException) "${provider.errorPrefix}IoException" else cause.javaClass.simpleName
             call.fail(type, cause.message, cause)
@@ -161,6 +215,7 @@ internal class Exchange(
     @Synchronized
     fun data(bytes: ByteArray, offset: Int, length: Int) {
         if (done || length <= 0) return
+        lastByte = Instant.now()
         safe {
             val reader = events
             if (reader != null) {
@@ -182,12 +237,12 @@ internal class Exchange(
     fun finish() {
         if (done) return
         done = true
-        safe { if (!streaming && status in 1..399 && aborted()) call.fail("CancellationException") }
         safe { collect() }
         body = null
         collector = null
         events = null
-        call.end()
+        // a stream ends with its last byte, however long it then stayed open
+        call.end(if (streaming && !broken) lastByte else null)
     }
 
     private fun collect() {
@@ -205,22 +260,31 @@ internal class Exchange(
         if (failure != null || data.text("status") == "failed") reported(failure)
     }
 
-    /** The model and the usage of a response too long to keep, such as a large batch of embeddings. */
+    /** What a response too long to keep says at its start and its end, such as a large batch of embeddings. */
     private fun outline(head: String, tail: String): JsonObject {
-        val all = head.takeLast(TAIL) + tail
-        val model = Regex("\"model\"\\s*:\\s*\"([^\"]*)\"").find(head.take(TAIL) + all)?.groupValues?.get(1)
-        val usage = all.lastIndexOf("\"usage\"").takeIf { it >= 0 }?.let { at ->
-            val open = all.indexOf('{', at)
+        val start = head.take(TAIL)
+        val end = head.takeLast(TAIL) + tail
+        fun field(name: String, text: String) = Regex("\"$name\"\\s*:\\s*\"([^\"]*)\"").find(text)?.groupValues?.get(1)
+        val usage = end.lastIndexOf("\"usage\"").takeIf { it >= 0 }?.let { at ->
+            val open = end.indexOf('{', at)
             var depth = 0
-            var end = -1
+            var close = -1
             var i = open
-            while (open >= 0 && i < all.length && end < 0) {
-                if (all[i] == '{') depth++ else if (all[i] == '}' && --depth == 0) end = i
+            while (open >= 0 && i < end.length && close < 0) {
+                if (end[i] == '{') depth++ else if (end[i] == '}' && --depth == 0) close = i
                 i++
             }
-            if (end < 0) null else parseJson(all.substring(open, end + 1))
+            if (close < 0) null else parseJson(end.substring(open, close + 1))
         }
-        return jsonObject("model" to string(model), "usage" to usage)
+        val finishReason = field("finish_reason", end)
+        return jsonObject(
+            "id" to string(field("id", start)),
+            "model" to string(field("model", start) ?: field("model", end)),
+            "status" to string(field("status", start)),
+            "stop_reason" to string(field("stop_reason", end)),
+            "choices" to finishReason?.let { JsonArray(listOf(jsonObject("finish_reason" to string(it)))) },
+            "usage" to usage,
+        )
     }
 
     /** The body as the client reads it: handed on unchanged, nothing read ahead. */
@@ -252,6 +316,7 @@ internal class Exchange(
 
         override fun close() {
             closed = true
+            closing()
             try {
                 super.close()
             } finally {

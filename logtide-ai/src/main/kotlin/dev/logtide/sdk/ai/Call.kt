@@ -10,6 +10,7 @@ import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.SpanKind
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.context.Context
+import java.time.Instant
 
 /** Telemetry must never break the caller. Nothing is logged: a message here could quote content. */
 internal inline fun safe(block: () -> Unit) {
@@ -34,11 +35,24 @@ private const val MAX_OPEN_CALLS = 1000
  */
 private val openCalls = LinkedHashSet<Call>()
 
+/** End every call still open, with what it received: the SDK or the process is closing. */
+private fun endOpenCalls() {
+    val calls = synchronized(openCalls) { openCalls.toList() }
+    calls.forEach { safe { it.finisher() } }
+}
+
+private val watchShutdown by lazy { safe { LogTideOpenTelemetry.beforeShutdown { endOpenCalls() } } }
+
 internal class Call(private val span: Span, val captureContent: Boolean) : AiCall {
+    /** How to end this call with what is known of it. */
+    @Volatile
+    var finisher: () -> Unit = { end() }
+
     private var ended = false
     private var failed = false
 
     init {
+        watchShutdown
         synchronized(openCalls) {
             if (openCalls.size >= MAX_OPEN_CALLS) {
                 val oldest = openCalls.iterator()
@@ -109,12 +123,15 @@ internal class Call(private val span: Span, val captureContent: Boolean) : AiCal
         span.setStatus(StatusCode.ERROR, status)
     }
 
+    override fun end() = end(null)
+
+    /** End the span [at] that moment, or now. */
     @Synchronized
-    override fun end() = safe {
+    fun end(at: Instant?) = safe {
         if (ended || dropped()) return@safe
         ended = true
         synchronized(openCalls) { openCalls.remove(this) }
-        span.end()
+        if (at == null) span.end() else span.end(at)
     }
 }
 
@@ -138,14 +155,16 @@ internal fun beginCall(info: AiCallInfo, captured: Captured): Call? = attempt {
         .setParent(captured.parent ?: Context.root())
         .setAttribute("gen_ai.operation.name", info.operation)
         .startSpan()
-    val call = Call(span, info.captureContent)
+    // embedding input is never recorded, not even through an error that quotes it
+    val capture = info.captureContent && info.operation != "embeddings"
+    val call = Call(span, capture)
     safe {
         call.set("gen_ai.provider.name", info.provider)
         call.set("gen_ai.request.model", info.model)
         call.set("gen_ai.tool.name", info.toolName)
         call.set("gen_ai.conversation.id", info.conversationId ?: captured.conversationId)
     }
-    if (info.captureContent && span.isRecording) {
+    if (capture && span.isRecording) {
         safe { info.systemInstructions?.takeIf { it.isNotEmpty() }?.let { call.set("gen_ai.system_instructions", Content.parts(it)) } }
         safe { info.inputMessages?.takeIf { it.isNotEmpty() }?.let { call.set("gen_ai.input.messages", Content.messages(it)) } }
         safe { info.toolArguments?.let { call.set("gen_ai.tool.call.arguments", Content.value(it, false)) } }
