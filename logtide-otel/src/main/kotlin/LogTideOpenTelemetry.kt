@@ -5,6 +5,7 @@ import dev.logtide.sdk.ActiveTraceContext
 import dev.logtide.sdk.Dsn
 import dev.logtide.sdk.SDK_NAME
 import dev.logtide.sdk.SDK_VERSION
+import dev.logtide.sdk.models.ClientMetrics
 import io.opentelemetry.api.baggage.propagation.W3CBaggagePropagator
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
 import io.opentelemetry.context.propagation.ContextPropagators
@@ -15,14 +16,12 @@ import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.Tracer
 import io.opentelemetry.context.Context
-import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.trace.ReadWriteSpan
 import io.opentelemetry.sdk.trace.ReadableSpan
 import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.trace.SdkTracerProvider
-import io.opentelemetry.sdk.trace.export.BatchSpanProcessor
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
@@ -176,7 +175,7 @@ object LogTideOpenTelemetry {
         Runtime.getRuntime().addShutdownHook(
             Thread {
                 runBeforeShutdown()
-                installedProvider?.forceFlush()?.join(5, TimeUnit.SECONDS)
+                installedProvider?.forceFlush()?.join(10, TimeUnit.SECONDS)
             }
         )
     }
@@ -218,6 +217,18 @@ object LogTideOpenTelemetry {
         }
     }
 
+    @Volatile
+    private var spans: SpanDeliveryProcessor? = null
+
+    /**
+     * What became of the spans of the last provider the preset built, counted
+     * as the logs are (`logsSent` is spans sent). Null before [create].
+     */
+    @JvmStatic
+    fun spanMetrics(): ClientMetrics? = spans?.stats()?.let {
+        ClientMetrics(it.sent, it.dropped, it.errors, it.retries, it.avgLatencyMs, it.circuitBreakerTrips)
+    }
+
     private fun traceStateHeader(state: io.opentelemetry.api.trace.TraceState): String {
         val parts = mutableListOf<String>()
         state.forEach { key, value -> parts.add("$key=$value") }
@@ -251,16 +262,16 @@ object LogTideOpenTelemetry {
         environment?.let { attributes.put(DEPLOYMENT_ENVIRONMENT, it) }
         release?.let { attributes.put(SERVICE_VERSION, it) }
 
-        val exporter = OtlpHttpSpanExporter.builder()
-            .setEndpoint("${url.trimEnd('/')}/v1/otlp/traces")
-            .addHeader("X-API-Key", key)
-            .build()
+        val delivery = SpanDeliveryProcessor("${url.trimEnd('/')}/v1/otlp/traces", key)
+        spans = delivery
+        // spans still buffered are sent when the JVM exits
+        shutdownHook
 
         return SdkTracerProvider.builder()
             .setResource(Resource.getDefault().merge(Resource.create(attributes.build())))
             .setSampler(LogTideSampler.create(tracesSampleRate))
             .addSpanProcessor(openSpansProcessor())
-            .addSpanProcessor(BatchSpanProcessor.builder(exporter).build())
+            .addSpanProcessor(delivery)
             .build()
     }
 }
