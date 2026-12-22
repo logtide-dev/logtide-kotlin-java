@@ -3,6 +3,7 @@ import com.vanniktech.maven.publish.SonatypeHost
 import helpers.configureMavenCentralMetadata
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import java.time.Duration
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 val kotlinJvmTarget: String by project
@@ -69,7 +70,7 @@ subprojects {
     tasks.withType<Test> {
         useJUnitPlatform()
         // for the suite as a whole; each test has its own limit in test-support
-        timeout.set(java.time.Duration.ofMinutes(5))
+        timeout.set(Duration.ofMinutes(5))
     }
 
     // every module tests against the same idea of what a LogTide server accepts
