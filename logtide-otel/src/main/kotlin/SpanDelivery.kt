@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
 
 private const val TIMEOUT_MS = 10_000L
+private const val MAX_EXACT = 9_007_199_254_740_991L
 
 /** One span as it goes on the wire, with what it shares with others. */
 private class Encoded(val resource: String, val scope: String, val span: ByteArray)
@@ -173,7 +174,12 @@ internal class SpanDeliveryProcessor(url: String, apiKey: String) : SpanProcesso
     private fun any(value: Any): JsonObject = when (value) {
         is Boolean -> obj("boolValue" to JsonPrimitive(value))
         // 64-bit integers are strings in OTLP/JSON
-        is Long, is Int -> obj("intValue" to text(value.toString()))
+        is Long, is Int -> if ((value as Number).toLong() in -MAX_EXACT..MAX_EXACT) {
+            obj("intValue" to text(value.toString()))
+        } else {
+            // the server reads integers as JSON numbers: beyond this it would round them
+            obj("stringValue" to text(value.toString()))
+        }
         is Double -> obj("doubleValue" to if (value.isFinite()) JsonPrimitive(value) else text(value.toString()))
         is List<*> -> obj("arrayValue" to obj("values" to JsonArray(value.filterNotNull().map(::any))))
         else -> obj("stringValue" to text(value.toString()))

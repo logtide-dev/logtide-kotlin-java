@@ -254,11 +254,11 @@ class LogTideInterceptor(
                             "method" to request.method,
                             "path" to path,
                             "status" to response.status,
-                            "duration" to duration,
-                            "error" to mapOf(
-                                "name" to ex::class.simpleName,
-                                "message" to ex.message
-                            )
+                            "duration" to (duration ?: 0L),
+                            "error" to listOfNotNull(
+                                ex::class.simpleName?.let { "name" to it },
+                                ex.message?.let { "message" to it },
+                            ).toMap()
                         )
                     )
                 } else if (logResponses) {

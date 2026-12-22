@@ -269,11 +269,11 @@ class LogTideFilter(
                             "method" to request.method,
                             "path" to path,
                             "status" to status,
-                            "duration" to duration,
-                            "error" to mapOf(
-                                "name" to exception::class.simpleName,
-                                "message" to exception.message
-                            )
+                            "duration" to (duration ?: 0L),
+                            "error" to listOfNotNull(
+                                exception::class.simpleName?.let { "name" to it },
+                                exception.message?.let { "message" to it },
+                            ).toMap()
                         )
                     )
                 } else if (logResponses) {
@@ -285,7 +285,7 @@ class LogTideFilter(
                             "method" to request.method,
                             "path" to path,
                             "status" to response.status,
-                            "duration" to duration
+                            "duration" to (duration ?: 0L)
                         )
                     )
                 }

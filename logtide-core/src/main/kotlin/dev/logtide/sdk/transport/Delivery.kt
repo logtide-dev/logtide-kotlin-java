@@ -16,10 +16,10 @@ sealed class SendOutcome {
     data class Retry(val retryAfterMs: Long? = null) : SendOutcome()
 
     /** 400 or 413: the batch is cut in halves to leave out what the server will not take. */
-    object Refused : SendOutcome()
+    data class Refused(val status: Int = 400, val reason: String? = null) : SendOutcome()
 
     /** 401, 403 or another 4xx: dropped. */
-    data class Rejected(val status: Int) : SendOutcome()
+    data class Rejected(val status: Int, val reason: String? = null) : SendOutcome()
 }
 
 data class DeliveryOptions(
@@ -115,6 +115,7 @@ class Delivery<T>(
     private var state = CircuitState.CLOSED
     private var attempts = 0L
     private var warned = false
+    private var warnedRefused = false
     /** Batches in a row of which the server took nothing. */
     private var refusedInFull = 0
     private var warnedRefusal = false
@@ -357,7 +358,12 @@ class Delivery<T>(
                 // after an outage everything that waited goes, not only full batches
                 drainUntil = lastSeq
             }
-            SendOutcome.Refused -> {
+            is SendOutcome.Refused -> {
+                // said once: entries the server will not take are lost, and nobody else would know
+                if (!warnedRefused) {
+                    warnedRefused = true
+                    onWarning("the server refused a batch (HTTP ${outcome.status}): ${outcome.reason ?: "no reason given"}")
+                }
                 errors++
                 answered()
                 // after two batches refused in full, the next ones are tried once
@@ -381,9 +387,12 @@ class Delivery<T>(
                 batch.origin.otherwise = true
                 errors++
                 dropped += size
-                if ((outcome.status == 401 || outcome.status == 403) && !warned) {
+                if (!warned) {
                     warned = true
-                    onWarning("the server refused the API key (HTTP ${outcome.status}): entries are dropped")
+                    onWarning(
+                        "the server did not accept a batch (HTTP ${outcome.status}), entries are dropped: " +
+                            (outcome.reason ?: "no reason given")
+                    )
                 }
             }
         }

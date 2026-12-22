@@ -32,6 +32,8 @@ data class LogTideClientOptions(
     var flushTimeout: Duration = 10.seconds,
     /** Time given to one request, connection and answer included. */
     var requestTimeout: Duration = 30.seconds,
+    /** Host name sent with every entry: the host's own when null, none when empty. */
+    var hostname: String? = null,
 ) {
     companion object {
         /**
@@ -96,6 +98,7 @@ class LogTideClientOptionsBuilder {
     var maxBatchBytes: Int = 5 * 1024 * 1024
     var flushTimeout: Duration = 10.seconds
     var requestTimeout: Duration = 30.seconds
+    var hostname: String? = null
 
     fun build(): LogTideClientOptions = LogTideClientOptions(
         apiUrl = apiUrl,
@@ -117,6 +120,7 @@ class LogTideClientOptionsBuilder {
         maxBatchBytes = maxBatchBytes,
         flushTimeout = flushTimeout,
         requestTimeout = requestTimeout,
+        hostname = hostname,
     )
 }
 

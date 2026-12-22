@@ -1,7 +1,9 @@
 package dev.logtide.sdk.serializers
 
 import java.math.BigDecimal
+import java.io.InputStream
 import java.math.BigInteger
+import java.nio.ByteBuffer
 import java.util.IdentityHashMap
 
 import kotlinx.serialization.KSerializer
@@ -18,6 +20,8 @@ import kotlinx.serialization.json.*
  */
 internal object AnyValueSerializer : KSerializer<Any> {
     private const val MAX_DEPTH = 32
+    /** Above this a JSON number is no longer read back exactly. */
+    private const val MAX_EXACT = 9_007_199_254_740_991L
 
     override val descriptor: SerialDescriptor =
         PrimitiveSerialDescriptor("AnyValue", PrimitiveKind.STRING)
@@ -29,6 +33,9 @@ internal object AnyValueSerializer : KSerializer<Any> {
 
         jsonEncoder.encodeJsonElement(element)
     }
+
+    /** A metadata object; Java callers, and casts, can put null where the type says there is none. */
+    fun metadata(value: Map<String, Any?>): JsonElement = serializeValue(value)
 
     override fun deserialize(decoder: Decoder): Any {
         val jsonDecoder = decoder as? JsonDecoder
@@ -47,21 +54,35 @@ internal object AnyValueSerializer : KSerializer<Any> {
                 is BigInteger, is BigDecimal -> JsonPrimitive(value.toString())
                 is Double -> if (value.isFinite()) JsonPrimitive(value) else JsonPrimitive(value.toString())
                 is Float -> if (value.isFinite()) JsonPrimitive(value) else JsonPrimitive(value.toString())
+                is Long -> if (value in -MAX_EXACT..MAX_EXACT) JsonPrimitive(value) else JsonPrimitive(value.toString())
                 is Number -> JsonPrimitive(value)
                 is String -> JsonPrimitive(value)
                 is Boolean -> JsonPrimitive(value)
                 is Map<*, *> -> nested(value, open) {
                     buildJsonObject {
                         value.forEach { (k, v) ->
-                            if (k is String && v != null) put(k, serializeValue(v, open))
+                            // a null the caller put there is part of what they logged
+                            put(k.toString(), v?.let { serializeValue(it, open) } ?: JsonNull)
                         }
                     }
                 }
                 is Collection<*> -> nested(value, open) {
                     buildJsonArray {
-                        value.forEach { item -> if (item != null) add(serializeValue(item, open)) }
+                        value.forEach { item -> add(item?.let { serializeValue(it, open) } ?: JsonNull) }
                     }
                 }
+                // bytes are described, not sent; a stream is not read
+                is ByteArray -> JsonPrimitive("[binary, ${value.size} bytes]")
+                is ByteBuffer -> JsonPrimitive("[binary, ${value.remaining()} bytes]")
+                is InputStream -> JsonPrimitive("[binary stream]")
+                is Array<*> -> serializeValue(value.asList(), open)
+                is IntArray -> serializeValue(value.asList(), open)
+                is LongArray -> serializeValue(value.asList(), open)
+                is ShortArray -> serializeValue(value.asList(), open)
+                is FloatArray -> serializeValue(value.asList(), open)
+                is DoubleArray -> serializeValue(value.asList(), open)
+                is BooleanArray -> serializeValue(value.asList(), open)
+                is CharArray -> JsonPrimitive(String(value))
                 else -> JsonPrimitive(value.toString())
             }
         } catch (e: Exception) {

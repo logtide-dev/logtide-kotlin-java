@@ -3,6 +3,7 @@ package dev.logtide.sdk.otel
 import dev.logtide.sdk.ActiveSpan
 import dev.logtide.sdk.ActiveTraceContext
 import dev.logtide.sdk.Dsn
+import dev.logtide.sdk.Hostname
 import dev.logtide.sdk.SDK_NAME
 import dev.logtide.sdk.SDK_VERSION
 import dev.logtide.sdk.models.ClientMetrics
@@ -55,11 +56,13 @@ object LogTideOpenTelemetry {
     private val DEPLOYMENT_ENVIRONMENT: AttributeKey<String> =
         AttributeKey.stringKey("deployment.environment")
     private val SERVICE_VERSION: AttributeKey<String> = AttributeKey.stringKey("service.version")
+    private val HOST_NAME: AttributeKey<String> = AttributeKey.stringKey("host.name")
 
     /**
      * Builds the tracer provider and wires log correlation and the span hooks
      * of the web integrations. Does not register anything globally.
      */
+    @JvmOverloads
     fun create(
         apiUrl: String? = null,
         apiKey: String? = null,
@@ -68,8 +71,10 @@ object LogTideOpenTelemetry {
         environment: String? = null,
         release: String? = null,
         tracesSampleRate: Double = 1.0,
+        /** `host.name` of the spans: the host's own when null, none when empty. */
+        hostname: String? = null,
     ): SdkTracerProvider {
-        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate)
+        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate, hostname)
         install(provider)
         return provider
     }
@@ -93,8 +98,9 @@ object LogTideOpenTelemetry {
         release: String? = null,
         tracesSampleRate: Double = 1.0,
         registerGlobal: Boolean = true,
+        hostname: String? = null,
     ): OpenTelemetrySdk {
-        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate)
+        val provider = buildProvider(apiUrl, apiKey, dsn, service, environment, release, tracesSampleRate, hostname)
         val builder = OpenTelemetrySdk.builder()
             .setTracerProvider(provider)
             .setPropagators(
@@ -243,6 +249,7 @@ object LogTideOpenTelemetry {
         environment: String?,
         release: String?,
         tracesSampleRate: Double,
+        hostname: String?,
     ): SdkTracerProvider {
         var url = apiUrl
         var key = apiKey
@@ -261,6 +268,7 @@ object LogTideOpenTelemetry {
         val attributes = Attributes.builder().put(SERVICE_NAME, service)
         environment?.let { attributes.put(DEPLOYMENT_ENVIRONMENT, it) }
         release?.let { attributes.put(SERVICE_VERSION, it) }
+        Hostname.resolve(hostname)?.let { attributes.put(HOST_NAME, it) }
 
         val delivery = SpanDeliveryProcessor("${url.trimEnd('/')}/v1/otlp/traces", key)
         spans = delivery

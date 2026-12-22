@@ -12,6 +12,12 @@ import dev.logtide.sdk.transport.IngestHttp
 import kotlinx.coroutines.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,7 +45,7 @@ class LogTideClient(private val options: LogTideClientOptions) {
         private const val INGEST_PATH = "/api/v1/ingest"
         private const val MAX_STACK_FRAMES = 100
         private const val MAX_ENTRY_BYTES = 100 * 1024
-        private const val MAX_VALUE = 1024
+        private const val MAX_VALUE = 10 * 1024
         private const val MAX_MESSAGE = 32 * 1024
         private const val ENTRY_OVERHEAD = 512
     }
@@ -53,6 +59,8 @@ class LogTideClient(private val options: LogTideClientOptions) {
 
     private val logger = LoggerFactory.getLogger(this::class.java)
 
+    private val hostname: String? = Hostname.resolve(options.hostname)
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -62,9 +70,14 @@ class LogTideClient(private val options: LogTideClientOptions) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        // the server takes an absent field, never a null one
+        explicitNulls = false
     }
 
-    private val http = IngestHttp(ingestUrl, options.apiKey, options.requestTimeout.inWholeMilliseconds)
+    // the log route of the server does not decompress request bodies
+    private val http = IngestHttp(
+        ingestUrl, options.apiKey, options.requestTimeout.inWholeMilliseconds, compress = false,
+    )
 
     // the buffer and the thread that sends it
     private val delivery = Delivery<ByteArray>(
@@ -220,6 +233,11 @@ class LogTideClient(private val options: LogTideClientOptions) {
             finalEntry = finalEntry.copy(metadata = mergedMetadata)
         }
 
+        // The host name, also in the metadata: the server drops the top level field of this route
+        if (hostname != null && finalEntry.metadata?.containsKey("hostname") != true) {
+            finalEntry = finalEntry.copy(metadata = (finalEntry.metadata ?: emptyMap()) + ("hostname" to hostname))
+        }
+
         // Stamp SDK identity (spec 003 §3); caller-provided value wins
         if (finalEntry.metadata?.containsKey("sdk") != true) {
             finalEntry = finalEntry.copy(
@@ -247,20 +265,10 @@ class LogTideClient(private val options: LogTideClientOptions) {
             return
         }
 
-        // Apply trace ID context
+        // Apply trace ID context; outside any trace the entry has none, never a made up one
         if (finalEntry.traceId == null) {
-            val contextTraceId = traceIdContext.get()
-            val metadataTraceId = entry.metadata?.get("traceId")?.toString()
-            finalEntry = if (contextTraceId != null) {
-                finalEntry.copy(traceId = contextTraceId)
-            } else if (metadataTraceId != null) {
-                finalEntry.copy(traceId = metadataTraceId)
-            } else {
-                if (options.debug) {
-                    logger.debug("No trace ID provided for log, generating one automatically")
-                }
-                finalEntry.copy(traceId = TraceContext.generateTraceId())
-            }
+            val contextTraceId = traceIdContext.get() ?: entry.metadata?.get("traceId")?.toString()
+            if (contextTraceId != null) finalEntry = finalEntry.copy(traceId = contextTraceId)
         }
 
         // Serialised here, one by one, so that a bad entry costs only itself
@@ -269,27 +277,51 @@ class LogTideClient(private val options: LogTideClientOptions) {
     }
 
     /** The entry as it goes on the wire, trimmed if too large; null if it cannot be written. */
-    private fun encode(entry: LogEntry): ByteArray? = try {
-        val bytes = json.encodeToString(entry).encodeToByteArray()
-        if (bytes.size <= MAX_ENTRY_BYTES) bytes else json.encodeToString(trimmed(entry)).encodeToByteArray()
+    private fun encode(raw: LogEntry): ByteArray? = try {
+        var entry = json.encodeToJsonElement(ServerShape.of(raw)).jsonObject
+        hostname?.let { entry = JsonObject(entry + ("hostname" to JsonPrimitive(it))) }
+        val bytes = entry.toString().encodeToByteArray()
+        if (bytes.size <= MAX_ENTRY_BYTES) bytes else trimmed(entry).toString().encodeToByteArray()
     } catch (e: Exception) {
         null
     } catch (e: StackOverflowError) {
         null
     }
 
-    /** Long values are cut to their start, and the entry says so. */
-    private fun trimmed(entry: LogEntry): LogEntry {
-        val metadata = entry.metadata.orEmpty().mapValues { (key, value) ->
-            val written = json.encodeToString(entry.copy(metadata = mapOf(key to value)))
-            if (written.length <= MAX_VALUE + ENTRY_OVERHEAD) value else value.toString().take(MAX_VALUE) + "..."
-        } + ("_truncated" to true)
-        val cut = entry.copy(message = entry.message.take(MAX_MESSAGE), metadata = metadata)
-        return if (json.encodeToString(cut).length <= MAX_ENTRY_BYTES) {
-            cut
-        } else {
-            cut.copy(metadata = mapOf("_truncated" to true))
+    /**
+     * Long values are cut to their start, and the entry says so: strings to
+     * about 10 KiB, then harder and harder while the entry is still too large.
+     */
+    private fun trimmed(entry: JsonObject): JsonObject {
+        val metadata = entry["metadata"] as? JsonObject ?: JsonObject(emptyMap())
+        val message = entry["message"]?.let { clamp(it, MAX_MESSAGE) }
+        fun with(values: Map<String, JsonElement>) = JsonObject(
+            entry + buildMap {
+                message?.let { put("message", it) }
+                put("metadata", JsonObject(values + ("_truncated" to JsonPrimitive(true))))
+            }
+        )
+        fun fits(candidate: JsonObject) = candidate.toString().encodeToByteArray().size <= MAX_ENTRY_BYTES
+
+        for (limit in intArrayOf(MAX_VALUE, MAX_VALUE / 10)) {
+            val cut = metadata.mapValues { clamp(it.value, limit) }
+            with(cut).let { if (fits(it)) return it }
+            // many small parts add up too: what is still large becomes the start of its text
+            val collapsed = cut.mapValues { (_, value) ->
+                val text = value.toString()
+                if (text.length <= limit + ENTRY_OVERHEAD) value else JsonPrimitive(text.take(limit) + "...")
+            }
+            with(collapsed).let { if (fits(it)) return it }
         }
+        return with(emptyMap())
+    }
+
+    private fun clamp(value: JsonElement, limit: Int): JsonElement = when {
+        value is JsonObject -> JsonObject(value.mapValues { clamp(it.value, limit) })
+        value is JsonArray -> JsonArray(value.map { clamp(it, limit) })
+        value is JsonPrimitive && value.isString && value.content.length > limit ->
+            JsonPrimitive(value.content.take(limit) + "...")
+        else -> value
     }
 
     private fun body(entries: List<ByteArray>): ByteArray {
@@ -581,13 +613,14 @@ class LogTideClient(private val options: LogTideClientOptions) {
         // Canonical StructuredException shape (spec 003 §4): the backend's
         // error grouping reads metadata.exception with type/message/language,
         // stacktrace frames of {file, function, line}, and a nested cause chain.
-        fun frames(current: Throwable): List<Map<String, Any?>> {
-            return current.stackTrace.take(MAX_STACK_FRAMES).map { element ->
-                mapOf(
-                    "file" to (element.fileName ?: "<unknown>"),
-                    "function" to "${element.className}.${element.methodName}",
-                    "line" to element.lineNumber.takeIf { it >= 0 },
-                )
+        fun frames(current: Throwable): List<Map<String, Any>> {
+            // outermost call first; when there are too many, the outermost are kept
+            return current.stackTrace.reversed().take(MAX_STACK_FRAMES).map { element ->
+                buildMap<String, Any> {
+                    put("file", element.fileName ?: "<unknown>")
+                    put("function", "${element.className}.${element.methodName}")
+                    if (element.lineNumber >= 0) put("line", element.lineNumber)
+                }
             }
         }
 
