@@ -76,7 +76,7 @@ class ReviewTest : AiTest() {
             val async = openai.async().chat().completions().createStreaming(chat())
             val first = java.util.concurrent.CountDownLatch(1)
             async.subscribe { first.countDown() }
-            first.await(5, TimeUnit.SECONDS)
+            assertTrue(first.await(5, TimeUnit.SECONDS), "the stream started")
             Thread.sleep(100)
             async.close()
             assertAbandoned(1)

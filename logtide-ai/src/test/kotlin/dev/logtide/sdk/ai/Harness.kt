@@ -37,7 +37,8 @@ abstract class AiTest {
     var answer: (RecordedRequest, String) -> MockResponse = { _, _ -> MockResponse().setResponseCode(500) }
     private lateinit var provider: SdkTracerProvider
 
-    val url: String get() = server.url("/").toString().trimEnd('/')
+    // the fake server listens on IPv4 only, and `localhost` may resolve to `::1` first
+    val url: String get() = "http://127.0.0.1:${server.port}"
 
     @BeforeTest
     fun startSdk() {
