@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.LoggerContext
 import ch.qos.logback.classic.util.LogbackMDCAdapter
@@ -30,7 +31,7 @@ class LogTideAppenderTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
         client = LogTideClient(
             LogTideClientOptions(

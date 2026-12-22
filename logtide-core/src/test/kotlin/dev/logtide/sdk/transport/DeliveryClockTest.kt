@@ -20,7 +20,7 @@ class DeliveryClockTest {
         send = { batch ->
             attempts.add(now)
             if (refuses(batch)) {
-                SendOutcome.Refused
+                SendOutcome.Refused()
             } else if (up) {
                 received.addAll(batch)
                 SendOutcome.Accepted()
@@ -54,7 +54,7 @@ class DeliveryClockTest {
         // two batches of 100 split 64 times each, then one request for each of the other eight
         assertEquals(2 * 129 + 8, attempts.size)
         assertEquals(1000, delivery.snapshot().dropped)
-        assertEquals(1, warnings.size)
+        assertEquals(2, warnings.size) // the first refusal, then giving up
 
         // one is accepted: splitting is allowed again, and a bad entry costs only itself
         refuses = { false }
@@ -76,7 +76,7 @@ class DeliveryClockTest {
 
         assertEquals((0 until 500).filter { it % 100 != 7 }, received)
         assertEquals(5, delivery.snapshot().dropped)
-        assertEquals(0, warnings.size)
+        assertEquals(1, warnings.size)
     }
 
     @Test
@@ -91,7 +91,7 @@ class DeliveryClockTest {
 
         assertEquals((0 until 100).filter { it != 50 }, received)
         assertEquals(21, delivery.snapshot().dropped)
-        assertEquals(0, warnings.size)
+        assertEquals(1, warnings.size)
     }
 
     @Test

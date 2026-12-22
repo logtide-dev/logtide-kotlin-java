@@ -1,5 +1,6 @@
 package dev.logtide.sdk
 
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.models.LogTideClientOptions
 import dev.logtide.sdk.models.LogTideClientOptionsBuilder
 import kotlinx.coroutines.runBlocking
@@ -23,7 +24,7 @@ class HooksTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
     }
 

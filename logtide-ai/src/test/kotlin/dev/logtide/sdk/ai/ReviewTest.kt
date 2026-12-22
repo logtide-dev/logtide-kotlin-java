@@ -1,5 +1,6 @@
 package dev.logtide.sdk.ai
 
+import dev.logtide.sdk.testing.logtideServer
 import com.anthropic.client.AnthropicClient
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.core.JsonValue
@@ -156,8 +157,9 @@ class ReviewTest : AiTest() {
     }
 
     @Test
+    @org.junit.jupiter.api.Timeout(90) // starts programs of its own
     fun `A16 an open stream is exported when the process ends`() {
-        val logtide = MockWebServer()
+        val logtide = logtideServer()
         logtide.start()
         repeat(5) { logtide.enqueue(MockResponse()) }
         answer = { _, _ -> stalling(textChunk("first")) }

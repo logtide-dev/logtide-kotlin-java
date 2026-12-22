@@ -1,5 +1,6 @@
 package dev.logtide.sdk.ai
 
+import dev.logtide.sdk.testing.logtideServer
 import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.models.messages.MessageCreateParams
 import com.anthropic.models.messages.Model
@@ -32,7 +33,7 @@ class SafetyTest : AiTest() {
     @Test
     fun `A08 with content off the marker is nowhere in what is sent to LogTide`() {
         val marker = "MARKER-7f3a"
-        val logtide = MockWebServer()
+        val logtide = logtideServer()
         logtide.start()
         repeat(5) { logtide.enqueue(MockResponse()) }
         val provider = LogTideOpenTelemetry.create(

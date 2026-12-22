@@ -15,6 +15,8 @@ val jars = (findProperty("logtide.jars") as String? ?: "").split(File.pathSepara
 
 sourceSets.test {
     kotlin.srcDir("../src/test/kotlin")
+    kotlin.srcDir("../../test-support/kotlin")
+    resources.srcDir("../../test-support/resources")
     // LogTidePluginTest reads internal members, so it only runs in the main build
     kotlin.exclude("LogTidePluginTest.kt")
 }

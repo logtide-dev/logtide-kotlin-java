@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.models.LogTideClientOptions
 import dev.logtide.sdk.spring.LogTideInterceptor
@@ -30,7 +31,7 @@ class LogTideInterceptorTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
 
         client = LogTideClient(

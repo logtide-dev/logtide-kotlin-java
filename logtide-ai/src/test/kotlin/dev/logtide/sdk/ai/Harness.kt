@@ -31,7 +31,7 @@ class Exported : SpanExporter {
 /** An initialised SDK with spans kept in memory, and a fake provider on a local port. */
 abstract class AiTest {
     val exported = Exported()
-    val server = MockWebServer()
+    val server = MockWebServer() // provider fake
     val requests = ConcurrentLinkedQueue<String>()
     @Volatile
     var answer: (RecordedRequest, String) -> MockResponse = { _, _ -> MockResponse().setResponseCode(500) }

@@ -68,6 +68,21 @@ subprojects {
 
     tasks.withType<Test> {
         useJUnitPlatform()
+        // for the suite as a whole; each test has its own limit in test-support
+        timeout.set(java.time.Duration.ofMinutes(5))
+    }
+
+    // every module tests against the same idea of what a LogTide server accepts
+    plugins.withType<JavaPlugin>().configureEach {
+        extensions.configure<SourceSetContainer> {
+            named("test") {
+                java.srcDir(rootProject.file("test-support/kotlin"))
+                resources.srcDir(rootProject.file("test-support/resources"))
+            }
+        }
+        dependencies.add("testImplementation", "org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.0")
+        dependencies.add("testImplementation", "com.squareup.okhttp3:mockwebserver:4.12.0")
+        dependencies.add("testImplementation", "org.junit.jupiter:junit-jupiter-api:5.10.1")
     }
 }
 

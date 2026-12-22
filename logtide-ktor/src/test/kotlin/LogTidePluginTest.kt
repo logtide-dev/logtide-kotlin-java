@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.ScopeContext
 import dev.logtide.sdk.currentTraceId
@@ -43,7 +44,7 @@ class LogTidePluginTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
     }
 

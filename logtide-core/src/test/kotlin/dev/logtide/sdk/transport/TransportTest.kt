@@ -1,5 +1,7 @@
 package dev.logtide.sdk.transport
 
+import dev.logtide.sdk.testing.logtideServer
+import dev.logtide.sdk.testing.checked
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.enums.CircuitState
 import dev.logtide.sdk.models.LogTideClientOptions
@@ -25,7 +27,7 @@ import kotlin.time.Duration.Companion.seconds
 /** The cases of the transport contract, through the log client, against a server that can misbehave. */
 class TransportTest {
 
-    private val server = MockWebServer()
+    private val server = logtideServer()
     private val bodies = CopyOnWriteArrayList<String>()
     private val accepted = CopyOnWriteArrayList<Int>()
     private val concurrent = AtomicInteger()
@@ -37,7 +39,7 @@ class TransportTest {
 
     @BeforeTest
     fun start() {
-        server.dispatcher = object : Dispatcher() {
+        server.dispatcher = checked(object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 mostConcurrent = maxOf(mostConcurrent, concurrent.incrementAndGet())
                 try {
@@ -54,7 +56,7 @@ class TransportTest {
                     concurrent.decrementAndGet()
                 }
             }
-        }
+        })
         server.start()
     }
 
@@ -241,7 +243,11 @@ class TransportTest {
         answer = down
         val client = client { circuitBreakerReset = 60.seconds; circuitBreakerThreshold = 1; batchSize = 3 }
         client.send(3)
-        while (client.getCircuitBreakerState() != CircuitState.OPEN) Thread.sleep(10)
+        val deadline = System.currentTimeMillis() + 10_000
+        while (client.getCircuitBreakerState() != CircuitState.OPEN) {
+            assertTrue(System.currentTimeMillis() < deadline, "the breaker never opened")
+            Thread.sleep(10)
+        }
         answer = { MockResponse() }
         runBlocking { client.close() }
         assertEquals(listOf(0, 1, 2), accepted.toList())
@@ -278,6 +284,7 @@ class TransportTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Timeout(90) // starts programs of its own
     fun `a program that only logs and ends still delivers, and ends soon when the server is down`() {
         fun run(): Long {
             val javaBin = java.io.File(System.getProperty("java.home"), "bin/java").path
@@ -310,12 +317,12 @@ class TransportTest {
     }
 
     @Test
-    fun `a body over 1 MiB is compressed`() {
+    fun `log bodies are never compressed, the server does not decompress them`() {
         val client = client { batchSize = 1000 }
         repeat(30) { client.info("svc", "m$it", mapOf("pad" to "x".repeat(90_000))) }
         assertTrue(client.flushed())
         assertEquals(30, accepted.size)
-        assertTrue((0 until server.requestCount).any { server.takeRequest().getHeader("Content-Encoding") == "gzip" })
+        assertTrue((0 until server.requestCount).none { server.takeRequest().getHeader("Content-Encoding") != null })
     }
 }
 

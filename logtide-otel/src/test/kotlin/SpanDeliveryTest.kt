@@ -1,5 +1,7 @@
 package dev.logtide.sdk.otel
 
+import dev.logtide.sdk.testing.logtideServer
+import dev.logtide.sdk.testing.checked
 import dev.logtide.sdk.ActiveTraceContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -20,7 +22,7 @@ import kotlin.test.assertTrue
 /** The transport cases that apply to spans as to logs. */
 class SpanDeliveryTest {
 
-    private val server = MockWebServer()
+    private val server = logtideServer()
     private val bodies = CopyOnWriteArrayList<String>()
     private val accepted = CopyOnWriteArrayList<String>()
 
@@ -29,7 +31,7 @@ class SpanDeliveryTest {
 
     @BeforeTest
     fun start() {
-        server.dispatcher = object : Dispatcher() {
+        server.dispatcher = checked(object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val body = request.body.readUtf8()
                 bodies.add(body)
@@ -37,7 +39,7 @@ class SpanDeliveryTest {
                 if (code == 200) accepted.addAll(names(body))
                 return MockResponse().setResponseCode(code)
             }
-        }
+        })
         server.start()
     }
 
@@ -97,14 +99,15 @@ class SpanDeliveryTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Timeout(90) // starts programs of its own
     fun `at exit logs and spans are sent at the same time, within one 10 second limit`() {
         val never = MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE)
-        server.dispatcher = object : Dispatcher() {
+        server.dispatcher = checked(object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 bodies.add(request.path + " " + System.currentTimeMillis())
                 return never
             }
-        }
+        })
         val javaBin = java.io.File(System.getProperty("java.home"), "bin/java").path
         val process = ProcessBuilder(
             javaBin, "-cp", System.getProperty("java.class.path"), ExitWithBoth::class.java.name,
@@ -120,6 +123,20 @@ class SpanDeliveryTest {
         val exit = ended - sent.values.min()
         println("EXIT logs and spans ${apart} ms apart, process over ${exit} ms after the first request")
         assertTrue(exit < 13_000, "exit took $exit ms")
+    }
+
+    @Test
+    fun `spans carry the host name, and integers a server cannot hold as text`() {
+        val provider = LogTideOpenTelemetry.create(
+            apiUrl = server.url("/").toString().removeSuffix("/"), apiKey = "lp_test", service = "t", hostname = "web-7",
+        )
+        provider.get("t").spanBuilder("s").setAttribute("big", 9_007_199_254_740_993L).startSpan().end()
+        provider.forceFlush().join(30, TimeUnit.SECONDS)
+
+        val body = bodies.single()
+        assertTrue("""{"key":"host.name","value":{"stringValue":"web-7"}}""" in body, body)
+        assertTrue("""{"key":"big","value":{"stringValue":"9007199254740993"}}""" in body, body)
+        provider.shutdown()
     }
 
     @Test

@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.ActiveTraceContext
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.SDK_NAME
@@ -27,7 +28,7 @@ class LogTideOpenTelemetryTest {
 
     @BeforeEach
     fun setup() {
-        otlpServer = MockWebServer()
+        otlpServer = logtideServer()
         otlpServer.start()
     }
 
@@ -90,7 +91,7 @@ class LogTideOpenTelemetryTest {
     @Test
     fun `logs inside a span carry its trace context`() {
         val tracer = createProvider().get("test")
-        val ingestServer = MockWebServer().also { it.start() }
+        val ingestServer = logtideServer().also { it.start() }
         val client = LogTideClient(
             LogTideClientOptions(
                 apiUrl = ingestServer.url("/").toString().removeSuffix("/"),
