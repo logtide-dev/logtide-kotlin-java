@@ -1,7 +1,6 @@
 package dev.logtide.sdk
 
 import dev.logtide.sdk.enums.LogLevel
-import dev.logtide.sdk.exceptions.BufferFullException
 import dev.logtide.sdk.models.LogEntry
 import dev.logtide.sdk.models.LogTideClientOptions
 import kotlinx.coroutines.*
@@ -197,32 +196,17 @@ class LogTideClientTest {
     }
 
     @Test
-    fun `should throw BufferFullException when buffer is full`() {
+    fun `a full buffer drops the oldest entry and never throws`() {
         val smallBufferClient = LogTideClient(
-            LogTideClientOptions(
-                apiUrl = "http://localhost:8080",
-                apiKey = "test_key",
-                maxBufferSize = 5
-            )
+            LogTideClientOptions(apiUrl = "http://localhost:8080", apiKey = "test_key", maxBufferSize = 5)
         )
 
-        // Fill buffer
-        repeat(5) {
+        repeat(6) {
             smallBufferClient.info("test", "Message $it")
         }
 
-        // Next log should throw
-        assertFailsWith<BufferFullException> {
-            smallBufferClient.info("test", "Overflow message")
-        }
-
-        runBlocking {
-            try {
-                smallBufferClient.close()
-            } catch (_: Exception) {
-                // Expected
-            }
-        }
+        assertEquals(1L, smallBufferClient.getMetrics().logsDropped)
+        runBlocking { smallBufferClient.close() }
     }
 
     @Test

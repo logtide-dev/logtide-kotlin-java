@@ -2,7 +2,6 @@ package dev.logtide.sdk
 
 import dev.logtide.sdk.enums.CircuitState
 import dev.logtide.sdk.enums.LogLevel
-import dev.logtide.sdk.exceptions.CircuitBreakerOpenException
 import dev.logtide.sdk.models.LogEntry
 import dev.logtide.sdk.models.LogTideClientOptions
 import kotlinx.coroutines.delay
@@ -383,14 +382,11 @@ class LogTideClientHttpTest {
 
         assertEquals(CircuitState.OPEN, client.getCircuitBreakerState())
 
-        // Next request should throw CircuitBreakerOpenException
-        client.info("test", "Should be blocked")
-        assertFailsWith<CircuitBreakerOpenException> {
-            client.flush()
-        }
-
-        // Should not have made additional HTTP request
-        assertEquals(3, mockServer.requestCount)
+        // Nothing is sent on its own while the circuit is open; an explicit flush tries once
+        client.info("test", "Kept")
+        mockServer.enqueue(MockResponse().setResponseCode(500))
+        client.flush()
+        assertEquals(4, mockServer.requestCount)
     }
 
     @Test

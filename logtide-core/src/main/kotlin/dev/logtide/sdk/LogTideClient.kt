@@ -5,28 +5,27 @@ package dev.logtide.sdk
 
 import dev.logtide.sdk.enums.CircuitState
 import dev.logtide.sdk.enums.LogLevel
-import dev.logtide.sdk.exceptions.BufferFullException
-import dev.logtide.sdk.exceptions.CircuitBreakerOpenException
-import dev.logtide.sdk.exceptions.HttpStatusException
 import dev.logtide.sdk.models.*
+import dev.logtide.sdk.transport.Delivery
+import dev.logtide.sdk.transport.DeliveryOptions
+import dev.logtide.sdk.transport.IngestHttp
 import kotlinx.coroutines.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import org.slf4j.LoggerFactory
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.*
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
-import kotlin.math.pow
+import kotlin.time.Duration
 
 /**
  * LogTide Kotlin SDK Client
@@ -39,6 +38,10 @@ class LogTideClient(private val options: LogTideClientOptions) {
         private const val MAX_TRACEID_LENGTH = 250
         private const val INGEST_PATH = "/api/v1/ingest"
         private const val MAX_STACK_FRAMES = 100
+        private const val MAX_ENTRY_BYTES = 100 * 1024
+        private const val MAX_VALUE = 1024
+        private const val MAX_MESSAGE = 32 * 1024
+        private const val ENTRY_OVERHEAD = 512
     }
 
     // apiUrl is the base URL of the instance; the ingest path is appended
@@ -61,46 +64,38 @@ class LogTideClient(private val options: LogTideClientOptions) {
         encodeDefaults = true
     }
 
-    // Thread-safe buffer for batching
-    private val buffer: MutableList<LogEntry> = Collections.synchronizedList(mutableListOf())
+    private val http = IngestHttp(ingestUrl, options.apiKey, options.requestTimeout.inWholeMilliseconds)
 
-    // Circuit breaker
-    private val circuitBreaker = CircuitBreaker(
-        threshold = options.circuitBreakerThreshold,
-        resetMs = options.circuitBreakerReset.inWholeMilliseconds
+    // the buffer and the thread that sends it
+    private val delivery = Delivery<ByteArray>(
+        options = DeliveryOptions(
+            batchSize = options.batchSize,
+            flushIntervalMs = options.flushInterval.inWholeMilliseconds.coerceAtLeast(1),
+            maxBufferSize = options.maxBufferSize,
+            maxBufferBytes = options.maxBufferBytes,
+            maxBatchBytes = options.maxBatchBytes,
+            maxRetries = options.maxRetries,
+            retryDelayMs = options.retryDelay.inWholeMilliseconds,
+            circuitBreakerThreshold = options.circuitBreakerThreshold,
+            circuitBreakerResetMs = options.circuitBreakerReset.inWholeMilliseconds,
+        ),
+        send = { entries -> http.post(body(entries)) },
+        sizeOf = { it.size },
+        onWarning = { logger.warn("LogTide: {}", it) },
     )
-
-    // Metrics tracking
-    private val metricsLock = Any()
-    private var metrics = ClientMetrics()
-    private val latencyWindow = mutableListOf<Double>()
-    private val maxLatencyWindow = 100
 
     // Trace ID context (uses shared ThreadLocal from TraceIdContext for coroutine compatibility)
     internal val traceIdContext: ThreadLocal<String?> get() = threadLocalTraceId
-
-    // Coroutine scope for async operations
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private fun baseRequestBuilder(url: String) = Request.Builder()
         .url(url)
         .header("X-API-Key", options.apiKey)
 
-    init {
-        // Setup periodic flush
-        scope.launch {
-            while (isActive) {
-                delay(options.flushInterval)
-                flush()
-            }
-        }
+    private val shutdownHook = thread(start = false) { delivery.close(options.flushTimeout.inWholeMilliseconds) }
 
-        // Register shutdown hook for graceful cleanup
-        Runtime.getRuntime().addShutdownHook(thread(start = false) {
-            runBlocking {
-                close()
-            }
-        })
+    init {
+        // best effort: what is buffered when the JVM exits gets one bounded try
+        Runtime.getRuntime().addShutdownHook(shutdownHook)
 
         if (options.debug) {
             logger.debug("Client initialized with apiUrl={}", options.apiUrl)
@@ -268,25 +263,44 @@ class LogTideClient(private val options: LogTideClientOptions) {
             }
         }
 
-        // Add to buffer
-        if (buffer.size >= options.maxBufferSize) {
-            if (options.enableMetrics) {
-                synchronized(metricsLock) {
-                    metrics = metrics.copy(logsDropped = metrics.logsDropped + 1)
-                }
-            }
-            if (options.debug) {
-                logger.debug("Buffer full, dropping log: ${entry.message}")
-            }
-            throw BufferFullException()
-        }
+        // Serialised here, one by one, so that a bad entry costs only itself
+        val bytes = encode(finalEntry)
+        if (bytes == null) delivery.drop() else delivery.add(bytes)
+    }
 
-        buffer.add(finalEntry)
+    /** The entry as it goes on the wire, trimmed if too large; null if it cannot be written. */
+    private fun encode(entry: LogEntry): ByteArray? = try {
+        val bytes = json.encodeToString(entry).encodeToByteArray()
+        if (bytes.size <= MAX_ENTRY_BYTES) bytes else json.encodeToString(trimmed(entry)).encodeToByteArray()
+    } catch (e: Exception) {
+        null
+    } catch (e: StackOverflowError) {
+        null
+    }
 
-        // Auto-flush if batch size reached
-        if (buffer.size >= options.batchSize) {
-            scope.launch { flush() }
+    /** Long values are cut to their start, and the entry says so. */
+    private fun trimmed(entry: LogEntry): LogEntry {
+        val metadata = entry.metadata.orEmpty().mapValues { (key, value) ->
+            val written = json.encodeToString(entry.copy(metadata = mapOf(key to value)))
+            if (written.length <= MAX_VALUE + ENTRY_OVERHEAD) value else value.toString().take(MAX_VALUE) + "..."
+        } + ("_truncated" to true)
+        val cut = entry.copy(message = entry.message.take(MAX_MESSAGE), metadata = metadata)
+        return if (json.encodeToString(cut).length <= MAX_ENTRY_BYTES) {
+            cut
+        } else {
+            cut.copy(metadata = mapOf("_truncated" to true))
         }
+    }
+
+    private fun body(entries: List<ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream(entries.sumOf { it.size + 1 } + 16)
+        out.write("{\"logs\":[".toByteArray())
+        entries.forEachIndexed { index, entry ->
+            if (index > 0) out.write(','.code)
+            out.write(entry)
+        }
+        out.write("]}".toByteArray())
+        return out.toByteArray()
     }
 
     fun metadataOrErrorToMap(metadataOrError: Any?): Map<String, Any>? {
@@ -373,139 +387,16 @@ class LogTideClient(private val options: LogTideClientOptions) {
     // ==================== Flush & Send ====================
 
     /**
-     * Flush buffered logs to LogTide API
-     * Implements retry logic with exponential backoff and circuit breaker pattern
+     * Send what is buffered now, waiting at most [LogTideClientOptions.flushTimeout].
+     * Cancelling the coroutine stops the wait, never the delivery.
      */
     suspend fun flush() {
-        if (buffer.isEmpty()) return
-
-        // Copy and clear buffer atomically
-        val logsToSend = synchronized(buffer) {
-            if (buffer.isEmpty()) return
-            val copy = buffer.toList()
-            buffer.clear()
-            copy
-        }
-
-        if (options.debug) {
-            logger.debug("Flushing ${logsToSend.size} logs...")
-        }
-
-        // Check circuit breaker
-        if (!circuitBreaker.canAttempt()) {
-            if (options.enableMetrics) {
-                synchronized(metricsLock) {
-                    metrics = metrics.copy(errors = metrics.errors + 1)
-                }
-            }
-            if (options.debug) {
-                logger.debug("Circuit breaker is OPEN, skipping flush")
-            }
-            throw CircuitBreakerOpenException()
-        }
-
-        // Retry logic with exponential backoff
-        var attempt = 0
-        var lastError: Exception? = null
-
-        while (attempt <= options.maxRetries) {
-            try {
-                val startTime = System.currentTimeMillis()
-
-                // Send logs via HTTP
-                sendLogs(logsToSend)
-
-                val latency = System.currentTimeMillis() - startTime
-
-                // Success!
-                circuitBreaker.recordSuccess()
-
-                if (options.enableMetrics) {
-                    synchronized(metricsLock) {
-                        metrics = metrics.copy(
-                            logsSent = metrics.logsSent + logsToSend.size,
-                            retries = metrics.retries + attempt
-                        )
-                        updateLatency(latency.toDouble())
-                    }
-                }
-
-                if (options.debug) {
-                    logger.debug("Successfully sent ${logsToSend.size} logs in ${latency}ms")
-                }
-
-                return
-
-            } catch (e: Exception) {
-                lastError = e
-                circuitBreaker.recordFailure()
-
-                if (options.enableMetrics) {
-                    synchronized(metricsLock) {
-                        metrics = metrics.copy(errors = metrics.errors + 1)
-                    }
-                }
-
-                // Permanent client errors (4xx except 408/429) will not become
-                // valid by retrying: drop the batch after the first attempt.
-                if (e is HttpStatusException && !e.isRetryable) {
-                    if (options.debug) {
-                        logger.error("Non-retryable error (HTTP ${e.statusCode}), dropping batch")
-                    }
-                    break
-                }
-
-                if (attempt < options.maxRetries) {
-                    // A server-provided Retry-After overrides the computed backoff
-                    val delayMs = (e as? HttpStatusException)?.retryAfterMs
-                        ?: (options.retryDelay.inWholeMilliseconds * (2.0.pow(attempt.toDouble())).toLong())
-                    if (options.debug) {
-                        logger.error("Attempt ${attempt + 1} failed: ${e.message}. Retrying in ${delayMs}ms...")
-                    }
-                    delay(delayMs)
-                    attempt++
-                } else {
-                    break
-                }
-            }
-        }
-
-        // All retries failed
-        if (options.debug) {
-            logger.error("All retry attempts failed: ${lastError?.message}")
-        }
-
-        if (circuitBreaker.getState() == CircuitState.OPEN && options.enableMetrics) {
-            synchronized(metricsLock) {
-                metrics = metrics.copy(circuitBreakerTrips = metrics.circuitBreakerTrips + 1)
-            }
-        }
+        flush(options.flushTimeout)
     }
 
-    private suspend fun sendLogs(logs: List<LogEntry>) = withContext(Dispatchers.IO) {
-        val payload = mapOf("logs" to logs)
-        val jsonBody = json.encodeToString(payload)
-
-        val request = baseRequestBuilder(ingestUrl)
-            .post(jsonBody.toRequestBody("application/json".toMediaType()))
-            .build()
-
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                if (options.debug) {
-                    logger.error(response.body?.charStream()?.readText())
-                    logger.error(payload.toString())
-                }
-                val retryAfterMs = response.header("Retry-After")
-                    ?.toDoubleOrNull()?.takeIf { it >= 0 }?.let { (it * 1000).toLong() }
-                throw HttpStatusException(
-                    response.code,
-                    "Failed to send logs: HTTP ${response.code} - ${response.message}",
-                    retryAfterMs,
-                )
-            }
-        }
-    }
+    /** [flush] with its own time limit; true when everything buffered has gone or been refused. */
+    suspend fun flush(timeout: Duration): Boolean =
+        runInterruptible(Dispatchers.IO) { delivery.flush(timeout.inWholeMilliseconds) }
 
     // ==================== Query API ====================
 
@@ -624,38 +515,48 @@ class LogTideClient(private val options: LogTideClientOptions) {
     /**
      * Get SDK metrics
      */
-    fun getMetrics(): ClientMetrics = synchronized(metricsLock) { metrics }
+    fun getMetrics(): ClientMetrics {
+        if (!options.enableMetrics) return ClientMetrics()
+        val stats = delivery.snapshot()
+        return ClientMetrics(
+            logsSent = stats.sent,
+            logsDropped = stats.dropped,
+            errors = stats.errors,
+            retries = stats.retries,
+            avgLatencyMs = stats.avgLatencyMs,
+            circuitBreakerTrips = stats.circuitBreakerTrips,
+        )
+    }
 
     /**
      * Reset SDK metrics
      */
-    fun resetMetrics() {
-        synchronized(metricsLock) {
-            metrics = ClientMetrics()
-            latencyWindow.clear()
-        }
-    }
+    fun resetMetrics() = delivery.resetStats()
 
     /**
      * Get circuit breaker state
      */
-    fun getCircuitBreakerState(): CircuitState = circuitBreaker.getState()
+    fun getCircuitBreakerState(): CircuitState = delivery.snapshot().state
 
     // ==================== Lifecycle ====================
 
     /**
-     * Close client and flush remaining logs
+     * Flush, waiting at most [LogTideClientOptions.flushTimeout], then stop. What
+     * could not be sent is counted as dropped, and so is everything logged later.
      */
     suspend fun close() {
         if (options.debug) {
             logger.debug("Closing client...")
         }
 
-        flush()
-        runCatching {
-            scope.cancel()
+        runInterruptible(Dispatchers.IO) { delivery.close(options.flushTimeout.inWholeMilliseconds) }
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook)
+        } catch (_: IllegalStateException) {
+            // already shutting down
         }
 
+        http.close()
         httpClient.dispatcher.executorService.shutdown()
         httpClient.connectionPool.evictAll()
     }
@@ -712,14 +613,6 @@ class LogTideClient(private val options: LogTideClientOptions) {
         }
 
         return serializeRecursive(error, isRoot = true)
-    }
-
-    private fun updateLatency(latency: Double) {
-        latencyWindow.add(latency)
-        if (latencyWindow.size > maxLatencyWindow) {
-            latencyWindow.removeAt(0)
-        }
-        metrics = metrics.copy(avgLatencyMs = latencyWindow.average())
     }
 
     private fun buildQueryParams(options: QueryOptions): Map<String, String> {

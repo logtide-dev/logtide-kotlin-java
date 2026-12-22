@@ -11,11 +11,11 @@ data class LogTideClientOptions(
     var apiKey: String,
     var batchSize: Int = 100,
     var flushInterval: Duration = 5.seconds,
-    var maxBufferSize: Int = 10000,
-    var maxRetries: Int = 3,
+    var maxBufferSize: Int = 20_000,
+    var maxRetries: Int = 30,
     var retryDelay: Duration = 1.seconds,
     var circuitBreakerThreshold: Int = 5,
-    var circuitBreakerReset: Duration = 30.seconds,
+    var circuitBreakerReset: Duration = 10.seconds,
     var enableMetrics: Boolean = true,
     var debug: Boolean = false,
     var globalMetadata: Map<String, Any> = emptyMap(),
@@ -23,7 +23,15 @@ data class LogTideClientOptions(
     /** Hook called before buffering: mutate the entry or return null to drop it. */
     var beforeSend: ((LogEntry) -> LogEntry?)? = null,
     /** Per-entry sampling rate in [0.0, 1.0], applied after beforeSend. */
-    var sampleRate: Double = 1.0
+    var sampleRate: Double = 1.0,
+    /** Most bytes of serialised entries held while they cannot be sent. */
+    var maxBufferBytes: Long = 16L * 1024 * 1024,
+    /** Most bytes in one request body. */
+    var maxBatchBytes: Int = 5 * 1024 * 1024,
+    /** How long `flush` and `close` wait at most. */
+    var flushTimeout: Duration = 10.seconds,
+    /** Time given to one request, connection and answer included. */
+    var requestTimeout: Duration = 30.seconds,
 ) {
     companion object {
         /**
@@ -49,7 +57,9 @@ data class LogTideClientOptions(
         require(batchSize > 0) { "batchSize must be positive" }
         require(maxBufferSize > 0) { "maxBufferSize must be positive" }
         require(maxRetries >= 0) { "maxRetries must be non-negative" }
-        require(circuitBreakerThreshold > 0) { "circuitBreakerThreshold must be positive" }
+        require(circuitBreakerThreshold >= 0) { "circuitBreakerThreshold must be non-negative" }
+        require(maxBufferBytes > 0) { "maxBufferBytes must be positive" }
+        require(maxBatchBytes > 0) { "maxBatchBytes must be positive" }
         require(sampleRate in 0.0..1.0) { "sampleRate must be between 0.0 and 1.0" }
     }
     
@@ -71,17 +81,21 @@ class LogTideClientOptionsBuilder {
     var apiKey: String = ""
     var batchSize: Int = 100
     var flushInterval: Duration = 5.seconds
-    var maxBufferSize: Int = 10000
-    var maxRetries: Int = 3
+    var maxBufferSize: Int = 20_000
+    var maxRetries: Int = 30
     var retryDelay: Duration = 1.seconds
     var circuitBreakerThreshold: Int = 5
-    var circuitBreakerReset: Duration = 30.seconds
+    var circuitBreakerReset: Duration = 10.seconds
     var enableMetrics: Boolean = true
     var debug: Boolean = false
     var globalMetadata: Map<String, Any> = emptyMap()
     var service: String? = null
     var beforeSend: ((LogEntry) -> LogEntry?)? = null
     var sampleRate: Double = 1.0
+    var maxBufferBytes: Long = 16L * 1024 * 1024
+    var maxBatchBytes: Int = 5 * 1024 * 1024
+    var flushTimeout: Duration = 10.seconds
+    var requestTimeout: Duration = 30.seconds
 
     fun build(): LogTideClientOptions = LogTideClientOptions(
         apiUrl = apiUrl,
@@ -98,7 +112,11 @@ class LogTideClientOptionsBuilder {
         globalMetadata = globalMetadata,
         service = service,
         beforeSend = beforeSend,
-        sampleRate = sampleRate
+        sampleRate = sampleRate,
+        maxBufferBytes = maxBufferBytes,
+        maxBatchBytes = maxBatchBytes,
+        flushTimeout = flushTimeout,
+        requestTimeout = requestTimeout,
     )
 }
 
