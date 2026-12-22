@@ -45,6 +45,7 @@ class LogTideClient(private val options: LogTideClientOptions) {
         private const val INGEST_PATH = "/api/v1/ingest"
         private const val MAX_STACK_FRAMES = 100
         private const val MAX_CAUSES = 10
+        private val FRAME_STEPS = intArrayOf(MAX_STACK_FRAMES, 50, 25, 10)
         private const val MAX_ENTRY_BYTES = 100 * 1024
         private const val MAX_VALUE = 10 * 1024
         private const val MAX_MESSAGE = 32 * 1024
@@ -306,26 +307,46 @@ class LogTideClient(private val options: LogTideClientOptions) {
 
         for (limit in intArrayOf(MAX_VALUE, MAX_VALUE / 10)) {
             val cut = metadata.mapValues { clamp(it.value, limit) }
-            with(cut).let { if (fits(it)) return it }
-            // many small parts add up too: what is still large becomes the start of its text.
-            // Not the exception, which the server only reads as an object
-            val collapsed = cut.mapValues { (key, value) ->
-                val text = value.toString()
-                if (key == "exception" || text.length <= limit + ENTRY_OVERHEAD) {
-                    value
-                } else {
-                    JsonPrimitive(text.take(limit) + "...")
+            // the outermost frames go first, at every level of the chain
+            for (frames in FRAME_STEPS) {
+                val shorter = cut.mapValues { (key, value) ->
+                    if (key == "exception" && value is JsonObject) shortened(value, frames) else value
                 }
+                with(shorter).let { if (fits(it)) return it }
+                // many small parts add up too: what is still large becomes the start of its text.
+                // Not the exception, which the server only reads as an object
+                val collapsed = shorter.mapValues { (key, value) ->
+                    val text = value.toString()
+                    if (key == "exception" || text.length <= limit + ENTRY_OVERHEAD) {
+                        value
+                    } else {
+                        JsonPrimitive(text.take(limit) + "...")
+                    }
+                }
+                with(collapsed).let { if (fits(it)) return it }
             }
-            with(collapsed).let { if (fits(it)) return it }
         }
-        // the rest goes; the exception stays, without its causes if they do not fit either
+        // the rest goes; the exception stays, losing its deepest causes only if it must
         val exception = metadata["exception"]?.let { clamp(it, MAX_VALUE / 10) as? JsonObject }
         if (exception != null) {
-            with(mapOf("exception" to exception)).let { if (fits(it)) return it }
-            with(mapOf("exception" to JsonObject(exception - "cause" - "raw"))).let { if (fits(it)) return it }
+            for (causes in MAX_CAUSES downTo 0) {
+                for (frames in FRAME_STEPS) {
+                    with(mapOf("exception" to shortened(exception, frames, causes))).let { if (fits(it)) return it }
+                }
+            }
         }
         return with(emptyMap())
+    }
+
+    /** [exception] with at most [frames] innermost frames at each level, and at most [causes] causes. */
+    private fun shortened(exception: JsonObject, frames: Int, causes: Int = MAX_CAUSES): JsonObject {
+        val out = exception.toMutableMap()
+        (exception["stacktrace"] as? JsonArray)?.let { out["stacktrace"] = JsonArray(it.take(frames)) }
+        val cause = exception["cause"] as? JsonObject
+        if (cause != null) {
+            if (causes > 0) out["cause"] = shortened(cause, frames, causes - 1) else out.remove("cause")
+        }
+        return JsonObject(out)
     }
 
     private fun clamp(value: JsonElement, limit: Int): JsonElement = when {

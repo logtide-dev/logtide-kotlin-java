@@ -221,6 +221,27 @@ class ServerShapeTest {
         assertEquals((15 downTo 5).map { "e$it" }, sent().single().metadata().chain())
     }
 
+    private fun chained(calls: Int, levels: Int): IllegalStateException =
+        if (calls > 0) {
+            chained(calls - 1, levels)
+        } else {
+            var error = IllegalStateException("e0")
+            for (i in 1..levels) error = IllegalStateException("e$i", error)
+            error
+        }
+
+    @Test
+    fun `an entry too large with its causes loses outer frames, not causes`() {
+        client.error("svc", "failed", chained(calls = 150, levels = 15))
+        val sent = sent().single().metadata()
+        assertEquals((15 downTo 5).map { "e$it" }, sent.chain())
+        assertEquals("true", sent.text("_truncated"))
+        generateSequence(sent.getValue("exception").jsonObject) { it["cause"]?.jsonObject }.forEach { level ->
+            val functions = level.getValue("stacktrace").jsonArray.map { it.jsonObject.text("function")!! }
+            assertTrue(functions.size in 10..99 && functions[0].endsWith(".chained"), functions.take(3).toString())
+        }
+    }
+
     @Test
     fun `a chain of causes that loops is followed once`() {
         val first = IllegalStateException("first")
