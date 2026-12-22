@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wrapOpenAI` for `com.openai:openai-java` (chat completions, responses, completions, embeddings) and `wrapAnthropic` for `com.anthropic:anthropic-java` (messages, stable and beta), synchronous, asynchronous and streaming, including the tool runner and message threads. Both clients are optional dependencies
 - `startAiCall` for any other provider and for tool executions, `withConversation` and `withConversationSuspend`
 - Content capture is off by default. When on, images and files are reduced to type and size, their links are removed, and each attribute is kept under 10 240 characters
-- `wrapAnthropic` turns off the client's own OpenTelemetry spans on the returned client, so that a call is not counted twice
-- `ScopeContext.currentOrNull()` and `LogTideOpenTelemetry.tracer()`
+- The client returned by `wrapAnthropic` keeps the client's own OpenTelemetry spans silent while LogTide is initialised, so that a call is not counted twice; `AiOptions.keepClientTelemetry` leaves them on
+- Calls still open when the tracer provider shuts down or the JVM exits are ended with what they received
+- `ScopeContext.currentOrNull()`, `LogTideOpenTelemetry.tracer()`, `LogTideOpenTelemetry.beforeShutdown()` and `LogTideOpenTelemetry.openSpansProcessor()`
 
 ## [0.10.0] - 2026-12-17
 

@@ -397,26 +397,31 @@ try (var conversation = LogTideAi.openConversation("chat-42")) {
 | `captureContent` | `false` | Record messages, system instructions and provider error messages |
 | `conversationId` | unset | Conversation of every call of the client; `withConversation` wins over it |
 | `provider` | `openai` / `anthropic` | Replaces `gen_ai.provider.name`, for compatible providers |
+| `keepClientTelemetry` | `false` | Leave the client's own OpenTelemetry spans on (Anthropic) |
 
 Each span is named `{operation} {model}` and carries the model, token usage (cached tokens included),
 finish reasons and, on failure, the error type. With content off no prompt, answer, tool argument or
 provider error message leaves the application. With content on, images and files are reduced to their
 type and size and their links are removed; embedding input is never recorded.
 
-### Anthropic spans are turned off
+### Anthropic's own spans
 
 `anthropic-java` has OpenTelemetry spans of its own, on by default. To avoid counting every call
-twice, `wrapAnthropic` turns them off on the client it returns, when the preset is already installed.
-If you wrap before initialising LogTide, turn them off yourself with `.openTelemetry(false)` on the
-client builder, or with `ANTHROPIC_OPEN_TELEMETRY=false`. To keep their spans instead, use the client
-without `wrapAnthropic`. `openai-java` has no tracing of its own; if an agent or instrumentation
-library traces it, turn one of the two off.
+twice, the client returned by `wrapAnthropic` keeps them silent while LogTide is initialised. This is
+decided at each call, so you can wrap before initialising; until then the client traces as usual.
+
+It silences all of that client's spans, including the ones for calls LogTide does not record, such as
+`countTokens` and batches. Use the unwrapped client for those if you want their spans, or set
+`keepClientTelemetry = true` and accept that model calls are counted twice. `openai-java` has no
+tracing of its own; if an agent or instrumentation library traces it, turn one of the two off.
 
 ### Conversations and parents
 
 A call is a child of the active span, else of the current scope's span, else it starts a new trace.
-The conversation and the parent are taken when you call the client, so helpers that send later (the
-Anthropic tool runner and message threads) and asynchronous calls keep them.
+A call, a stream or a tool runner keeps the conversation and parent it had when you made it, even
+when it had none, however late or on whatever thread the request is sent. A message thread and a
+client service are used many times, so they take the context of each send. A thread falls back to
+the conversation or span it was created in only while that block or span is still open.
 
 In coroutines use `withConversationSuspend`, which follows the coroutine across threads:
 
@@ -454,11 +459,21 @@ try (AiCall call = LogTideAi.startAiCall(
 }
 ```
 
+### Streams left open
+
+A stream you close early is recorded with what was received, and is not an error. A stream still open
+when the tracer provider shuts down, or when the JVM exits, is ended with the time of its last byte
+and sent. If you build the tracer provider yourself, add `LogTideOpenTelemetry.openSpansProcessor()`
+before your exporter's processor so this also happens on `close()`.
+
 ### Limits
 
 - A request that is retried gives one span per attempt: only the last one has tokens, and it carries `http.request.resend_count`.
-- A response that is never read or closed is not recorded.
+- A call that is never awaited or read may not be recorded until the SDK shuts down. At most 1000 calls are kept open.
+- A process killed without running shutdown hooks sends nothing for open calls: close the SDK first.
 - Code inside a tool run by the Anthropic tool runner sees the context of the thread that iterates the runner.
+- A tool runner created from a message thread takes the context as a thread does.
+- A failure the client raises after the answer has arrived, such as invalid JSON, is not marked on the span.
 - WebSocket and realtime APIs, batches and token counting are not recorded.
 
 ---
