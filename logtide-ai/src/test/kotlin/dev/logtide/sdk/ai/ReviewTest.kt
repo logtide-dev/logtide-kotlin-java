@@ -318,13 +318,15 @@ class ReviewTest : AiTest() {
 
     @Test
     fun `an aborted asynchronous call ends when it is aborted`() {
-        answer = { _, _ -> json(completion()).setHeadersDelay(20, TimeUnit.SECONDS) }
+        // short enough for the fake server to shut down, long enough to tell the abort from the answer
+        answer = { _, _ -> json(completion()).setHeadersDelay(4, TimeUnit.SECONDS) }
         val async = wrapOpenAI(openAI(url)).async()
         val future = async.chat().completions().create(chat())
         Thread.sleep(500)
         future.cancel(true)
         val aborted = span()
         assertEquals("CancellationException", aborted.string("error.type"))
+        assertTrue(aborted.endEpochNanos - aborted.startEpochNanos < 2_000_000_000, "ended at the abort")
         exported.spans.clear()
 
         val stream = async.chat().completions().createStreaming(chat())

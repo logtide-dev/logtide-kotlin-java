@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeoutException
 import java.util.function.Consumer
 
@@ -61,13 +62,36 @@ private class SyncOpenAI(private val target: OpenAIClient, private val binding: 
  * Cancelling the future of a call, or closing a stream that has not opened, does
  * not reach the transport: the client only drops the answer when it comes.
  */
-private fun watchAbort(result: Any, abort: Abort) {
-    when (result) {
-        is CompletableFuture<*> -> result.whenComplete { _, error ->
+private fun watchAbort(result: Any, abort: Abort): Any = when (result) {
+    is CompletableFuture<*> -> result.also {
+        it.whenComplete { _, error ->
             if (error is CancellationException || error is TimeoutException) abort.abort()
         }
+    }
+    is AsyncStreamResponse<*> -> {
         // completes when the stream is closed, and after one that was read to its end
-        is AsyncStreamResponse<*> -> result.onCompleteFuture().whenComplete { _, _ -> abort.abort() }
+        result.onCompleteFuture().whenComplete { _, _ -> abort.abort() }
+        @Suppress("UNCHECKED_CAST")
+        Closing(result as AsyncStreamResponse<Any>, abort)
+    }
+    else -> result
+}
+
+/** Marks the call as given up before the client starts closing, which can fail a read in progress. */
+private class Closing<T>(private val target: AsyncStreamResponse<T>, private val abort: Abort) :
+    AsyncStreamResponse<T> {
+
+    override fun subscribe(handler: AsyncStreamResponse.Handler<T>): AsyncStreamResponse<T> =
+        apply { target.subscribe(handler) }
+
+    override fun subscribe(handler: AsyncStreamResponse.Handler<T>, executor: Executor): AsyncStreamResponse<T> =
+        apply { target.subscribe(handler, executor) }
+
+    override fun onCompleteFuture(): CompletableFuture<Void?> = target.onCompleteFuture()
+
+    override fun close() {
+        abort.closing()
+        target.close()
     }
 }
 

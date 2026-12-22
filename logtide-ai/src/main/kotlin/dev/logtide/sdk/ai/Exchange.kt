@@ -56,12 +56,21 @@ internal val submitted = ThreadLocal<Captured?>()
 /** The application gave up on a call, maybe before the request existed. */
 internal class Abort {
     private var aborted = false
+    private var closing = false
     private var exchange: Exchange? = null
 
     @Synchronized
     fun attach(next: Exchange) {
         exchange = next
+        if (closing) next.closing()
         if (aborted) next.cancelled()
+    }
+
+    /** The caller is closing what the call returned: reads may now fail. */
+    @Synchronized
+    fun closing() {
+        closing = true
+        exchange?.closing()
     }
 
     @Synchronized
@@ -276,7 +285,8 @@ internal class Exchange(
             }
             if (close < 0) null else parseJson(end.substring(open, close + 1))
         }
-        val finishReason = field("finish_reason", end)
+        // a chat completion gives it before the content, not after
+        val finishReason = field("finish_reason", end) ?: field("finish_reason", start)
         return jsonObject(
             "id" to string(field("id", start)),
             "model" to string(field("model", start) ?: field("model", end)),

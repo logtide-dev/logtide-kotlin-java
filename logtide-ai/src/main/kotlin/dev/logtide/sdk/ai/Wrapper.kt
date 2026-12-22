@@ -25,8 +25,11 @@ internal class Binding(
     private val install: (builder: Any, source: Source) -> Unit,
     /** The delegating class of a synchronous client. */
     private val view: (client: Any, binding: Binding) -> Any,
-    /** Tell [Abort] when the caller gives up on what a call returned, where the client does not. */
-    private val watch: ((result: Any, abort: Abort) -> Unit)? = null,
+    /**
+     * Tell [Abort] when the caller gives up on what a call returned, where the
+     * client does not; returns what to hand to the caller.
+     */
+    private val watch: ((result: Any, abort: Abort) -> Any)? = null,
 ) {
 
     /** A copy of a client or service that records with [source]; `withOptions` never changes the original. */
@@ -77,8 +80,8 @@ internal class Binding(
             val bound = source?.let { attempt { rebind(target, it) } } ?: target
             val result = call(bound, method, arguments)
             val given = abort
-            if (given != null && result != null) safe { watch?.invoke(result, given) }
-            return result
+            if (given == null || result == null) return result
+            return attempt { watch?.invoke(result, given) } ?: result
         }
     }
 
