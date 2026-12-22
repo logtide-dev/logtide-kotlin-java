@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The SDK could crash an Android app.** While the server was unreachable, the automatic flush threw `CircuitBreakerOpenException` out of a coroutine with no handler. Sending now runs on a thread of its own and throws nothing into the application
 - **Logs were lost after a server outage.** The client sent its whole backlog in one request, discarded batches while the circuit breaker was open without counting them, and gave up a batch after 3 retries. Logs are now kept in the buffer and sent in order, at most 1000 per request
-- The automatic flush threw `CircuitBreakerOpenException` out of a coroutine with no handler, which ends an Android app
 - One value that could not be serialised (a cycle, a failing `toString`) lost the whole batch
 - A full buffer threw `BufferFullException` into the application
 - A request to a server that never answered had no overall timeout

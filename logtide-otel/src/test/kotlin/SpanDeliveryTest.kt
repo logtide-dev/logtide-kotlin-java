@@ -97,6 +97,32 @@ class SpanDeliveryTest {
     }
 
     @Test
+    fun `at exit logs and spans are sent at the same time, within one 10 second limit`() {
+        val never = MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                bodies.add(request.path + " " + System.currentTimeMillis())
+                return never
+            }
+        }
+        val javaBin = java.io.File(System.getProperty("java.home"), "bin/java").path
+        val process = ProcessBuilder(
+            javaBin, "-cp", System.getProperty("java.class.path"), ExitWithBoth::class.java.name,
+            server.url("/").toString().removeSuffix("/"),
+        ).redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS))
+        val ended = System.currentTimeMillis()
+
+        val sent = bodies.associate { it.substringBefore(' ') to it.substringAfter(' ').toLong() }
+        assertEquals(setOf("/api/v1/ingest", "/v1/otlp/traces"), sent.keys)
+        val apart = kotlin.math.abs(sent.getValue("/api/v1/ingest") - sent.getValue("/v1/otlp/traces"))
+        assertTrue(apart < 3_000, "sent $apart ms apart")
+        val exit = ended - sent.values.min()
+        println("EXIT logs and spans ${apart} ms apart, process over ${exit} ms after the first request")
+        assertTrue(exit < 13_000, "exit took $exit ms")
+    }
+
+    @Test
     fun `a span is written as OTLP JSON`() {
         val provider = provider()
         val tracer = provider.get("scope-name")
@@ -119,5 +145,16 @@ class SpanDeliveryTest {
         assertEquals("2", child.getValue("status").jsonObject.getValue("code").jsonPrimitive.content)
         assertTrue("scope-name" in bodies.joinToString() && "service.name" in bodies.joinToString())
         provider.shutdown()
+    }
+}
+
+/** One log and one span, then the program just ends. */
+object ExitWithBoth {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val client = dev.logtide.sdk.LogTideClient(dev.logtide.sdk.models.LogTideClientOptions(args[0], "k"))
+        val provider = LogTideOpenTelemetry.create(apiUrl = args[0], apiKey = "k", service = "t")
+        client.info("svc", "m")
+        provider.get("t").spanBuilder("s").startSpan().end()
     }
 }
