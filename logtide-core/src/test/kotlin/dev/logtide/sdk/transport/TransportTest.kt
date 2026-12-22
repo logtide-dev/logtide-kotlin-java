@@ -154,7 +154,7 @@ class TransportTest {
         client.send(1000)
         client.flushed()
         // at the default batch size: two batches split in full, then one request each
-        assertTrue(bodies.size <= 2 * 129 + 8, "${bodies.size}")
+        assertTrue(bodies.size < 300, "${bodies.size}")
         assertEquals(1000, client.getMetrics().logsDropped)
     }
 

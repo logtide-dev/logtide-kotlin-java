@@ -80,6 +80,21 @@ class DeliveryClockTest {
     }
 
     @Test
+    fun `refused batches of fewer than 10 entries do not stop the splitting`() {
+        refuses = { batch -> batch.any { it < 0 } || 50 in batch }
+        for (bad in listOf(1, 1, 9, 9)) {
+            repeat(bad) { delivery.add(-1) }
+            delivery.flush(60_000)
+        }
+        repeat(100) { delivery.add(it) }
+        delivery.flush(60_000)
+
+        assertEquals((0 until 100).filter { it != 50 }, received)
+        assertEquals(21, delivery.snapshot().dropped)
+        assertEquals(0, warnings.size)
+    }
+
+    @Test
     fun `T08 Retry-After is waited out`() {
         up = false
         retryAfter = 40_000

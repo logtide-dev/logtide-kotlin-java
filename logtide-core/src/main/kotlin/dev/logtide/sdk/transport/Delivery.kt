@@ -49,6 +49,8 @@ private const val MAX_PER_REQUEST = 1000
 private const val MAX_PAUSE_MS = 10_000L
 private const val MAX_RETRY_AFTER_MS = 300_000L
 private const val MAX_SPLITS = 64
+/** Smallest batch whose refusal says something about the server rather than about its entries. */
+private const val MIN_FOR_REFUSAL = 10
 private const val LATENCIES = 100
 
 /**
@@ -76,7 +78,8 @@ class Delivery<T>(
     private class Entry<T>(val seq: Long, val value: T, val bytes: Int)
 
     /** What the pieces of one batch share. */
-    private class Origin(var remaining: Int) {
+    private class Origin(val size: Int) {
+        var remaining = size
         var splits = 0
         var accepted = false
         /** Some of it was lost for another reason than a refusal. */
@@ -389,7 +392,8 @@ class Delivery<T>(
     /** [size] entries of [origin] are gone for good because the server would not take them. */
     private fun refused(origin: Origin, size: Int) {
         origin.remaining -= size
-        if (origin.remaining <= 0 && !origin.accepted && !origin.otherwise) refusedInFull++
+        val inFull = origin.remaining <= 0 && !origin.accepted && !origin.otherwise
+        if (inFull && origin.size >= MIN_FOR_REFUSAL) refusedInFull++
     }
 
     /** The server answered: it is not down. */

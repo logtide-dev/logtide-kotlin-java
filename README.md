@@ -191,7 +191,7 @@ with at most 1000 logs each. While the server is unreachable or answers 408, 429
 in the buffer and are sent when it comes back. When the buffer is full the oldest are dropped and
 counted in `logsDropped`; logging never throws. A batch refused with 400 or 413 is split, so that
 only the entries the server will not take are lost.
-If two batches in a row are refused entirely, the next ones are sent once and dropped, with one
+If two batches of 10 logs or more in a row are refused entirely, the next ones are sent once and dropped, with one
 warning, until the server accepts one.
 
 `flush()` waits up to `flushTimeout`, and `flush(timeout)` tells you whether everything went.
