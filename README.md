@@ -33,6 +33,10 @@
 - ✅ **Spring Boot, Ktor middleware** for auto-logging HTTP requests
 - ✅ **Full Kotlin coroutines support** with suspend functions
 
+> **Upgrade to 0.11.0.** With a LogTide server, versions 0.9.3 to 0.10.0 delivered no log unless it
+> had both a span id and a session id, and versions 0.5.0 to 0.9.1 delivered no log without
+> metadata. Version 0.9.2 is not affected.
+
 ## Requirements
 
 - JVM 17 or higher
@@ -137,6 +141,7 @@ runBlocking {
 | `circuitBreakerThreshold` | `Int` | `5` | Failures before opening the circuit, `0` disables it |
 | `circuitBreakerReset` | `Duration` | `10.seconds` | Time before retrying after the circuit opens |
 | `requestTimeout` | `Duration` | `30.seconds` | Time given to one request |
+| `hostname` | `String?` | the host's own | Host name sent with logs, `""` for none |
 | `flushTimeout` | `Duration` | `10.seconds` | Longest wait of `flush` and `close` |
 | `enableMetrics` | `Boolean` | `true` | Track internal metrics |
 | `debug` | `Boolean` | `false` | Enable debug logging to console |
