@@ -177,16 +177,34 @@ class ServerShapeTest {
 
     private fun throwing(): Nothing = error("boom")
 
+    private fun deep(calls: Int): Nothing = if (calls == 0) throwing() else deep(calls - 1)
+
+    private fun failure(): IllegalStateException = try {
+        deep(200)
+    } catch (e: IllegalStateException) {
+        e
+    }
+
+    private fun JsonObject.functions() = getValue("exception").jsonObject.getValue("stacktrace").jsonArray
+        .map { it.jsonObject.text("function")!! }
+
     @Test
-    fun `stack frames go outermost first`() {
-        try {
-            throwing()
-        } catch (e: IllegalStateException) {
-            client.error("svc", "failed", e)
-        }
-        val exception = sent().single().metadata().getValue("exception").jsonObject
-        val functions = exception.getValue("stacktrace").jsonArray.map { it.jsonObject.text("function")!! }
-        assertTrue(functions.last().endsWith(".throwing"), functions.takeLast(3).toString())
+    fun `the throwing line is the first frame, and the innermost 100 are kept`() {
+        client.error("svc", "failed", failure())
+        val functions = sent().single().metadata().functions()
+        assertEquals(100, functions.size)
+        assertTrue(functions[0].endsWith(".throwing"), functions.take(3).toString())
+        assertTrue(functions[1].endsWith(".deep"), functions.take(3).toString())
+    }
+
+    @Test
+    fun `an entry trimmed for size keeps its stack from the throwing line`() {
+        val metadata = client.metadataOrErrorToMap(failure())!! + (1..200).associate { "k$it" to "x".repeat(2_000) }
+        client.log(LogEntry("svc", LogLevel.ERROR, "failed", metadata = metadata))
+        val sent = sent().single().metadata()
+        assertEquals("true", sent.text("_truncated"))
+        assertTrue(sent.functions()[0].endsWith(".throwing"), sent.functions().take(3).toString())
+        assertEquals(100, sent.functions().size)
     }
 
     @Test

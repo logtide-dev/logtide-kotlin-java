@@ -306,12 +306,23 @@ class LogTideClient(private val options: LogTideClientOptions) {
         for (limit in intArrayOf(MAX_VALUE, MAX_VALUE / 10)) {
             val cut = metadata.mapValues { clamp(it.value, limit) }
             with(cut).let { if (fits(it)) return it }
-            // many small parts add up too: what is still large becomes the start of its text
-            val collapsed = cut.mapValues { (_, value) ->
+            // many small parts add up too: what is still large becomes the start of its text.
+            // Not the exception, which the server only reads as an object
+            val collapsed = cut.mapValues { (key, value) ->
                 val text = value.toString()
-                if (text.length <= limit + ENTRY_OVERHEAD) value else JsonPrimitive(text.take(limit) + "...")
+                if (key == "exception" || text.length <= limit + ENTRY_OVERHEAD) {
+                    value
+                } else {
+                    JsonPrimitive(text.take(limit) + "...")
+                }
             }
             with(collapsed).let { if (fits(it)) return it }
+        }
+        // the rest goes; the exception stays, without its causes if they do not fit either
+        val exception = metadata["exception"]?.let { clamp(it, MAX_VALUE / 10) as? JsonObject }
+        if (exception != null) {
+            with(mapOf("exception" to exception)).let { if (fits(it)) return it }
+            with(mapOf("exception" to JsonObject(exception - "cause" - "raw"))).let { if (fits(it)) return it }
         }
         return with(emptyMap())
     }
@@ -614,8 +625,8 @@ class LogTideClient(private val options: LogTideClientOptions) {
         // error grouping reads metadata.exception with type/message/language,
         // stacktrace frames of {file, function, line}, and a nested cause chain.
         fun frames(current: Throwable): List<Map<String, Any>> {
-            // outermost call first; when there are too many, the outermost are kept
-            return current.stackTrace.reversed().take(MAX_STACK_FRAMES).map { element ->
+            // innermost call first, as the JVM lists them: the server reads the throwing line at index 0
+            return current.stackTrace.take(MAX_STACK_FRAMES).map { element ->
                 buildMap<String, Any> {
                     put("file", element.fileName ?: "<unknown>")
                     put("function", "${element.className}.${element.methodName}")
