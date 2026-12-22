@@ -386,14 +386,17 @@ class AnthropicTest : AiTest() {
         answer = { _, _ -> if (streaming) sse(stream) else json(message()) }
         val scope = dev.logtide.sdk.Scope().apply { setTraceContext("d".repeat(32), "4".repeat(16)) }
         val previous = dev.logtide.sdk.ScopeContext.activate(scope)
+        val conversation = openConversation("conv-t")
         val thread = try {
-            withConversation("conv-t", Supplier { client().beta().messages().thread(threadParams()) })
+            client().beta().messages().thread(threadParams())
         } finally {
             dev.logtide.sdk.ScopeContext.restore(previous)
         }
+        dev.logtide.sdk.ScopeContext.activate(scope)
         thread.send("one")
         streaming = true
         thread.sendStreaming("two").use { it.stream().count() }
+        dev.logtide.sdk.ScopeContext.restore(previous)
 
         spans(2).forEach {
             assertEquals("conv-t", it.string("gen_ai.conversation.id"))
@@ -405,6 +408,7 @@ class AnthropicTest : AiTest() {
         answer = { _, _ -> json(apiError(), 400) }
         assertFailsWith<BadRequestException> { thread.send("three") }
         assertEquals("conv-t", span().string("gen_ai.conversation.id"))
+        conversation.close()
     }
 
     @Test
@@ -412,7 +416,8 @@ class AnthropicTest : AiTest() {
         var streaming = false
         answer = { _, _ -> if (streaming) sse(stream) else json(message()) }
         val async = client().async()
-        val thread = withConversation("conv-at", Supplier { async.beta().messages().thread(threadParams()) })
+        val conversation = openConversation("conv-at")
+        val thread = async.beta().messages().thread(threadParams())
         thread.send("one").get(5, TimeUnit.SECONDS)
         streaming = true
         val response = thread.sendStreaming("two")
@@ -423,18 +428,19 @@ class AnthropicTest : AiTest() {
         assertFailsWith<Exception> { thread.send("three").get(5, TimeUnit.SECONDS) }
 
         spans(3).forEach { assertEquals("conv-at", it.string("gen_ai.conversation.id")) }
+        conversation.close()
     }
 
     @Test
     fun `A15 helpers of the thread and raw response`() {
         toolThenAnswer()
-        val thread = withConversation("conv-tr", Supplier {
-            client().beta().messages().thread(
-                ThreadCreateParams.builder().model("claude-test").maxTokens(100)
-                    .addUserMessage("weather?").addTool(weather { "sunny" }).build()
-            )
-        })
+        val conversation = openConversation("conv-tr")
+        val thread = client().beta().messages().thread(
+            ThreadCreateParams.builder().model("claude-test").maxTokens(100)
+                .addUserMessage("weather?").addTool(weather { "sunny" }).build()
+        )
         assertEquals(2, thread.toolRunner().count())
+        conversation.close()
         spans(2).forEach { assertEquals("conv-tr", it.string("gen_ai.conversation.id")) }
 
         exported.spans.clear()
