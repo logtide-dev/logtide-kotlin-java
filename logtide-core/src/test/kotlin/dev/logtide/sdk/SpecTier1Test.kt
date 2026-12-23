@@ -1,5 +1,6 @@
 package dev.logtide.sdk
 
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.exceptions.DsnParseException
 import dev.logtide.sdk.models.LogTideClientOptions
 import kotlinx.coroutines.runBlocking
@@ -62,7 +63,7 @@ class ServiceInOptionsTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
     }
 

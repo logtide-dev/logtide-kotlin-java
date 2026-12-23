@@ -1,5 +1,6 @@
 package dev.logtide.sdk
 
+import dev.logtide.sdk.testing.logtideServer
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -23,7 +24,7 @@ class TraceparentInterceptorTest {
 
     @BeforeEach
     fun setup() {
-        server = MockWebServer()
+        server = logtideServer()
         server.start()
         server.enqueue(MockResponse().setResponseCode(200))
     }

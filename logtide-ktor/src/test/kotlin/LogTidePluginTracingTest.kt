@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.ActiveTraceContext
 import dev.logtide.sdk.models.LogEntry
 import dev.logtide.sdk.ktor.LogTidePlugin
@@ -30,7 +31,7 @@ class LogTidePluginTracingTest {
 
     @BeforeEach
     fun setup() {
-        ingest = MockWebServer().also { it.start() }
+        ingest = logtideServer().also { it.start() }
         testProvider(collector)
     }
 

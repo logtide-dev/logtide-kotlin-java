@@ -26,11 +26,16 @@
 - ✅ **Query API** for searching and filtering logs
 - ✅ **Live tail** with Server-Sent Events (SSE)
 - ✅ **Distributed tracing**: OpenTelemetry preset exporting spans to LogTide, W3C `traceparent` propagation, logs correlated with the active span
+- ✅ **AI calls**: OpenAI and Anthropic clients recorded as spans, content off by default
 - ✅ **Global metadata** added to all logs
 - ✅ **Structured error serialization**
 - ✅ **Internal metrics** (logs sent, errors, latency, etc.)
 - ✅ **Spring Boot, Ktor middleware** for auto-logging HTTP requests
 - ✅ **Full Kotlin coroutines support** with suspend functions
+
+> **Upgrade to 0.11.0.** With a LogTide server, versions 0.9.3 to 0.10.0 delivered no log unless it
+> had both a span id and a session id, and versions 0.5.0 to 0.9.1 delivered no log without
+> metadata. Version 0.9.2 is not affected.
 
 ## Requirements
 
@@ -40,13 +45,14 @@
 
 ## Installation
 
-Group `io.github.logtide-dev`, current version `0.10.0`. `logtide-core` has the client; add the
+Group `io.github.logtide-dev`, current version `0.11.0`. `logtide-core` has the client; add the
 modules you use:
 
 | Artifact          | Contents                                            |
 | ----------------- | --------------------------------------------------- |
 | `logtide-core`    | `LogTideClient`, scopes, `TraceparentInterceptor`   |
 | `logtide-otel`    | OpenTelemetry tracing preset                        |
+| `logtide-ai`      | AI calls: OpenAI and Anthropic wrappers, manual spans |
 | `logtide-spring`  | Spring Boot `LogTideInterceptor`                    |
 | `logtide-ktor`    | Ktor `LogTidePlugin`                                |
 | `logtide-jakarta` | Jakarta Servlet `LogTideFilter`                     |
@@ -56,9 +62,9 @@ modules you use:
 
 ```kotlin
 dependencies {
-    implementation("io.github.logtide-dev:logtide-core:0.10.0")
-    implementation("io.github.logtide-dev:logtide-otel:0.10.0")    // tracing preset
-    implementation("io.github.logtide-dev:logtide-spring:0.10.0")  // or -ktor, -jakarta, -logback
+    implementation("io.github.logtide-dev:logtide-core:0.11.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")    // tracing preset
+    implementation("io.github.logtide-dev:logtide-spring:0.11.0")  // or -ktor, -jakarta, -logback
 }
 ```
 
@@ -66,9 +72,9 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.logtide-dev:logtide-core:0.10.0'
-    implementation 'io.github.logtide-dev:logtide-otel:0.10.0'
-    implementation 'io.github.logtide-dev:logtide-spring:0.10.0'
+    implementation 'io.github.logtide-dev:logtide-core:0.11.0'
+    implementation 'io.github.logtide-dev:logtide-otel:0.11.0'
+    implementation 'io.github.logtide-dev:logtide-spring:0.11.0'
 }
 ```
 
@@ -78,12 +84,12 @@ dependencies {
 <dependency>
     <groupId>io.github.logtide-dev</groupId>
     <artifactId>logtide-core</artifactId>
-    <version>0.10.0</version>
+    <version>0.11.0</version>
 </dependency>
 <dependency>
     <groupId>io.github.logtide-dev</groupId>
     <artifactId>logtide-otel</artifactId>
-    <version>0.10.0</version>
+    <version>0.11.0</version>
 </dependency>
 ```
 
@@ -127,11 +133,16 @@ runBlocking {
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `maxBufferSize` | `Int` | `10000` | Max logs in buffer (prevents memory leak) |
-| `maxRetries` | `Int` | `3` | Max retry attempts on failure |
-| `retryDelay` | `Duration` | `1.seconds` | Initial retry delay (exponential backoff) |
-| `circuitBreakerThreshold` | `Int` | `5` | Failures before opening circuit |
-| `circuitBreakerReset` | `Duration` | `30.seconds` | Time before retrying after circuit opens |
+| `maxBufferSize` | `Int` | `20000` | Most logs held while they cannot be sent |
+| `maxBufferBytes` | `Long` | 16 MiB | The same limit, in bytes |
+| `maxBatchBytes` | `Int` | 5 MiB | Most bytes in one request |
+| `maxRetries` | `Int` | `30` | Retries of one batch, about five minutes of outage |
+| `retryDelay` | `Duration` | `1.seconds` | First pause, doubling up to 10 seconds; `Retry-After` wins |
+| `circuitBreakerThreshold` | `Int` | `5` | Failures before opening the circuit, `0` disables it |
+| `circuitBreakerReset` | `Duration` | `10.seconds` | Time before retrying after the circuit opens |
+| `requestTimeout` | `Duration` | `30.seconds` | Time given to one request |
+| `hostname` | `String?` | the host's own | Host name sent with logs, `""` for none |
+| `flushTimeout` | `Duration` | `10.seconds` | Longest wait of `flush` and `close` |
 | `enableMetrics` | `Boolean` | `true` | Track internal metrics |
 | `debug` | `Boolean` | `false` | Enable debug logging to console |
 | `globalMetadata` | `Map<String, Any>` | `emptyMap()` | Metadata added to all logs |
@@ -175,6 +186,26 @@ val client = LogTideClient(
     )
 )
 ```
+
+---
+
+## Delivery
+
+Logging never blocks on the network. A background thread sends one request at a time, oldest first,
+with at most 1000 logs each. While the server is unreachable or answers 408, 429 or 5xx, logs stay
+in the buffer and are sent when it comes back. When the buffer is full the oldest are dropped and
+counted in `logsDropped`; logging never throws. A batch refused with 400 or 413 is split, so that
+only the entries the server will not take are lost.
+If two batches of 10 logs or more in a row are refused entirely, the next ones are sent once and dropped, with one
+warning, until the server accepts one.
+
+`flush()` waits up to `flushTimeout`, and `flush(timeout)` tells you whether everything went.
+Cancelling the coroutine stops the wait, not the delivery. `close()` flushes, then counts what is
+left as dropped; the same happens, best effort, when the JVM exits. Spans exported by the preset
+follow the same rules.
+
+The buffer is in memory. On Android shutdown hooks do not run and a killed process loses what was
+not sent: call `flush()` when the app goes to the background.
 
 ---
 
@@ -226,7 +257,7 @@ The `logtide-otel` module configures the official OpenTelemetry SDK to export sp
 
 ```kotlin
 dependencies {
-    implementation("io.github.logtide-dev:logtide-otel:0.10.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")
 }
 ```
 
@@ -333,6 +364,146 @@ client.withNewTraceId {
 ```
 
 An explicit trace ID wins over the active span, which wins over the scope and the client-level ID.
+
+---
+
+## AI calls
+
+The `logtide-ai` module records calls to language models as spans, so LogTide can show them as
+conversations with token counts. It wraps the official clients
+`com.openai:openai-java` and `com.anthropic:anthropic-java`, synchronous and asynchronous. Both are
+optional: add the one you use yourself. It is tested with openai-java 5.10.0 and anthropic-java 3.26.0.
+
+```kotlin
+dependencies {
+    implementation("io.github.logtide-dev:logtide-ai:0.11.0")
+    implementation("io.github.logtide-dev:logtide-otel:0.11.0")
+    implementation("com.openai:openai-java:5.10.0")          // and/or
+    implementation("com.anthropic:anthropic-java:3.26.0")
+}
+```
+
+Initialise the [tracing preset](#opentelemetry-preset) first, then wrap the client. The wrapped client
+behaves like the one you pass, which is left untouched. Without the preset nothing is recorded.
+
+```kotlin
+import dev.logtide.sdk.ai.AiOptions
+import dev.logtide.sdk.ai.withConversation
+import dev.logtide.sdk.ai.wrapAnthropic
+import dev.logtide.sdk.ai.wrapOpenAI
+import dev.logtide.sdk.otel.LogTideOpenTelemetry
+
+LogTideOpenTelemetry.createSdk(dsn = "https://lp_key@logs.example.com", service = "assistant")
+
+val openai = wrapOpenAI(OpenAIOkHttpClient.fromEnv())
+val anthropic = wrapAnthropic(AnthropicOkHttpClient.fromEnv(), AiOptions(captureContent = false))
+
+withConversation("chat-42") {
+    openai.chat().completions().create(params)
+}
+```
+
+```java
+import dev.logtide.sdk.ai.AiOptions;
+import dev.logtide.sdk.ai.LogTideAi;
+import dev.logtide.sdk.ai.LogTideAnthropic;
+import dev.logtide.sdk.ai.LogTideOpenAI;
+
+OpenAIClient openai = LogTideOpenAI.wrapOpenAI(OpenAIOkHttpClient.fromEnv());
+AnthropicClient anthropic =
+    LogTideAnthropic.wrapAnthropic(AnthropicOkHttpClient.fromEnv(), new AiOptions(false));
+
+ChatCompletion answer =
+    LogTideAi.withConversation("chat-42", () -> openai.chat().completions().create(params));
+
+try (var conversation = LogTideAi.openConversation("chat-42")) {
+    anthropic.messages().create(messageParams);
+}
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `captureContent` | `false` | Record messages, system instructions and provider error messages |
+| `conversationId` | unset | Conversation of every call of the client; `withConversation` wins over it |
+| `provider` | `openai` / `anthropic` | Replaces `gen_ai.provider.name`, for compatible providers |
+| `keepClientTelemetry` | `false` | Leave the client's own OpenTelemetry spans on (Anthropic) |
+
+Each span is named `{operation} {model}` and carries the model, token usage (cached tokens included),
+finish reasons and, on failure, the error type. With content off no prompt, answer, tool argument or
+provider error message leaves the application. With content on, images and files are reduced to their
+type and size and their links are removed; embedding input is never recorded.
+
+### Anthropic's own spans
+
+`anthropic-java` has OpenTelemetry spans of its own, on by default. To avoid counting every call
+twice, the client returned by `wrapAnthropic` keeps them silent while LogTide is initialised. This is
+decided at each call, so you can wrap before initialising; until then the client traces as usual.
+
+It silences all of that client's spans, including the ones for calls LogTide does not record, such as
+`countTokens` and batches. Use the unwrapped client for those if you want their spans, or set
+`keepClientTelemetry = true` and accept that model calls are counted twice. `openai-java` has no
+tracing of its own; if an agent or instrumentation library traces it, turn one of the two off.
+
+### Conversations and parents
+
+A call is a child of the active span, else of the current scope's span, else it starts a new trace.
+A call, a stream or a tool runner keeps the conversation and parent it had when you made it, even
+when it had none, however late or on whatever thread the request is sent. A message thread and a
+client service are used many times, so they take the context of each send. A thread falls back to
+the conversation or span it was created in only while that block or span is still open.
+
+In coroutines use `withConversationSuspend`, which follows the coroutine across threads:
+
+```kotlin
+withConversationSuspend("chat-42") {
+    openai.async().chat().completions().create(params).await()
+}
+```
+
+`withConversation` is bound to the thread. A call made from a `thenCompose` or from another executor
+is outside it: wrap that block again, or set `conversationId` on the wrapper.
+
+### Manual calls
+
+For any other provider, or to record the tools your code runs:
+
+```kotlin
+startAiCall(AiCallInfo(provider = "mistral", model = "mistral-large")).use { call ->
+    try {
+        val result = callTheModel()
+        call.recordUsage(AiUsage(inputTokens = result.promptTokens, outputTokens = result.completionTokens))
+    } catch (e: Exception) {
+        call.recordError(e)
+        throw e
+    }
+}
+
+startAiCall(AiCallInfo(operation = "execute_tool", toolName = "weather")).use { runTheTool() }
+```
+
+```java
+try (AiCall call = LogTideAi.startAiCall(
+        AiCallInfo.builder().provider("mistral").model("mistral-large").build())) {
+    call.recordUsage(new AiUsage(120L, 40L));
+}
+```
+
+### Streams left open
+
+A stream you close early is recorded with what was received, and is not an error. A stream still open
+when the tracer provider shuts down, or when the JVM exits, is ended with the time of its last byte
+and sent. If you build the tracer provider yourself, add `LogTideOpenTelemetry.openSpansProcessor()`
+before your exporter's processor so this also happens on `close()`.
+
+### Limits
+
+- A request that is retried gives one span per attempt: only the last one has tokens, and it carries `http.request.resend_count`.
+- A call that is never awaited or read may not be recorded until the SDK shuts down. At most 1000 calls are kept open.
+- A process killed without running shutdown hooks sends nothing for open calls: close the SDK first.
+- Code inside a tool run by the Anthropic tool runner sees the context of the thread that iterates the runner.
+- A tool runner created from a message thread takes the context as a thread does.
+- A failure the client raises after the answer has arrived, such as invalid JSON, is not marked on the span.
+- WebSocket and realtime APIs, batches and token counting are not recorded.
 
 ---
 

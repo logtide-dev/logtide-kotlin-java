@@ -5,4 +5,4 @@ package dev.logtide.sdk
  * Keep [SDK_VERSION] in sync with `projectVersion` in gradle.properties.
  */
 const val SDK_NAME = "logtide-kotlin"
-const val SDK_VERSION = "0.10.0"
+const val SDK_VERSION = "0.11.0"

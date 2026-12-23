@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.ScopeContext
 import dev.logtide.sdk.currentTraceId
@@ -43,7 +44,7 @@ class LogTidePluginTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
     }
 
@@ -545,7 +546,7 @@ class LogTidePluginTest {
         assertTrue(config.skipPaths.isEmpty())
         assertEquals(100, config.clientOptions.batchSize)
         assertEquals(5.seconds, config.clientOptions.flushInterval)
-        assertEquals(10000, config.clientOptions.maxBufferSize)
+        assertEquals(20000, config.clientOptions.maxBufferSize)
         assertTrue(config.clientOptions.enableMetrics)
         assertFalse(config.clientOptions.debug)
         assertTrue(config.clientOptions.globalMetadata.isEmpty())

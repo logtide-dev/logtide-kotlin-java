@@ -1,3 +1,4 @@
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.LogTideClient
 import dev.logtide.sdk.jakarta.LogTideFilter
 import dev.logtide.sdk.models.LogTideClientOptions
@@ -36,7 +37,7 @@ class LogTideFilterTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
 
         client = LogTideClient(

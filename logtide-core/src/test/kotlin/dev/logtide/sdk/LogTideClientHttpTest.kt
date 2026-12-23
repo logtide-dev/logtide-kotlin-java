@@ -1,8 +1,8 @@
 package dev.logtide.sdk
 
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.enums.CircuitState
 import dev.logtide.sdk.enums.LogLevel
-import dev.logtide.sdk.exceptions.CircuitBreakerOpenException
 import dev.logtide.sdk.models.LogEntry
 import dev.logtide.sdk.models.LogTideClientOptions
 import kotlinx.coroutines.delay
@@ -33,7 +33,7 @@ class LogTideClientHttpTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
     }
 
@@ -324,19 +324,15 @@ class LogTideClientHttpTest {
     }
 
     @Test
-    fun `auto-generated trace ids use the w3c format`() = runBlocking {
+    fun `no trace id is made up for a log outside a span`() = runBlocking {
         client = createClient()
         mockServer.enqueue(MockResponse().setResponseCode(200))
 
         client.info("test-service", "Test message")
         client.flush()
 
-        val request = mockServer.takeRequest(5, TimeUnit.SECONDS)
-        assertNotNull(request)
-        val body = request.body.readUtf8()
-        val traceId = Regex("\"trace_id\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
-        assertNotNull(traceId, "trace_id missing in: $body")
-        assertTrue(traceId.matches(Regex("[0-9a-f]{32}")), "not w3c format: $traceId")
+        val body = mockServer.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertTrue("trace_id" !in body, body)
     }
 
     // ==================== Circuit Breaker Tests ====================
@@ -383,14 +379,11 @@ class LogTideClientHttpTest {
 
         assertEquals(CircuitState.OPEN, client.getCircuitBreakerState())
 
-        // Next request should throw CircuitBreakerOpenException
-        client.info("test", "Should be blocked")
-        assertFailsWith<CircuitBreakerOpenException> {
-            client.flush()
-        }
-
-        // Should not have made additional HTTP request
-        assertEquals(3, mockServer.requestCount)
+        // Nothing is sent on its own while the circuit is open; an explicit flush tries once
+        client.info("test", "Kept")
+        mockServer.enqueue(MockResponse().setResponseCode(500))
+        client.flush()
+        assertEquals(4, mockServer.requestCount)
     }
 
     @Test

@@ -21,11 +21,11 @@ class LogTideClientOptionsTest {
         assertEquals("lp_test_key", options.apiKey)
         assertEquals(100, options.batchSize)
         assertEquals(5.seconds, options.flushInterval)
-        assertEquals(10000, options.maxBufferSize)
-        assertEquals(3, options.maxRetries)
+        assertEquals(20000, options.maxBufferSize)
+        assertEquals(30, options.maxRetries)
         assertEquals(1.seconds, options.retryDelay)
         assertEquals(5, options.circuitBreakerThreshold)
-        assertEquals(30.seconds, options.circuitBreakerReset)
+        assertEquals(10.seconds, options.circuitBreakerReset)
         assertTrue(options.enableMetrics)
         assertFalse(options.debug)
         assertTrue(options.globalMetadata.isEmpty())
@@ -138,15 +138,9 @@ class LogTideClientOptionsTest {
     }
 
     @Test
-    fun `should throw on zero circuitBreakerThreshold`() {
-        val exception = assertFailsWith<IllegalArgumentException> {
-            LogTideClientOptions(
-                apiUrl = "http://localhost",
-                apiKey = "key",
-                circuitBreakerThreshold = 0
-            )
-        }
-        assertEquals("circuitBreakerThreshold must be positive", exception.message)
+    fun `zero circuitBreakerThreshold disables the breaker`() {
+        val options = LogTideClientOptions(apiUrl = "http://localhost", apiKey = "key", circuitBreakerThreshold = 0)
+        assertEquals(0, options.circuitBreakerThreshold)
     }
 
     @Test
@@ -158,7 +152,7 @@ class LogTideClientOptionsTest {
                 circuitBreakerThreshold = -5
             )
         }
-        assertEquals("circuitBreakerThreshold must be positive", exception.message)
+        assertEquals("circuitBreakerThreshold must be non-negative", exception.message)
     }
 
     // ==================== Deprecated Properties Tests ====================
@@ -244,11 +238,11 @@ class LogTideClientOptionsTest {
         assertEquals("", builder.apiKey)
         assertEquals(100, builder.batchSize)
         assertEquals(5.seconds, builder.flushInterval)
-        assertEquals(10000, builder.maxBufferSize)
-        assertEquals(3, builder.maxRetries)
+        assertEquals(20000, builder.maxBufferSize)
+        assertEquals(30, builder.maxRetries)
         assertEquals(1.seconds, builder.retryDelay)
         assertEquals(5, builder.circuitBreakerThreshold)
-        assertEquals(30.seconds, builder.circuitBreakerReset)
+        assertEquals(10.seconds, builder.circuitBreakerReset)
         assertTrue(builder.enableMetrics)
         assertFalse(builder.debug)
         assertTrue(builder.globalMetadata.isEmpty())

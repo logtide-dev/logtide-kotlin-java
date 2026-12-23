@@ -178,6 +178,9 @@ object ScopeContext {
         return scope
     }
 
+    /** The current scope, or null when this thread has none. Creates nothing. */
+    fun currentOrNull(): Scope? = threadLocalScope.get()
+
     /** Clears the current thread's scope (mainly for tests). */
     fun clear(): Unit = threadLocalScope.remove()
 

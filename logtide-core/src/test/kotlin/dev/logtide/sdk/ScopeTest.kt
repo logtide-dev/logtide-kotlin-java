@@ -1,5 +1,6 @@
 package dev.logtide.sdk
 
+import dev.logtide.sdk.testing.logtideServer
 import dev.logtide.sdk.models.LogEntry
 import dev.logtide.sdk.models.LogTideClientOptions
 import dev.logtide.sdk.enums.LogLevel
@@ -111,7 +112,7 @@ class ScopeClientIntegrationTest {
 
     @BeforeEach
     fun setup() {
-        mockServer = MockWebServer()
+        mockServer = logtideServer()
         mockServer.start()
         client = LogTideClient(
             LogTideClientOptions(

@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-23
+
+### Upgrade: earlier versions could not deliver logs
+
+A LogTide server refuses a field sent as `null`, and refuses the whole batch for it.
+
+- **0.9.3 to 0.10.0 delivered no log unless it had both a span id and a session id**: the client sent `"span_id": null` and `"session_id": null` for what it did not have. Ordinary logging from these versions never arrived. Spans did
+- **0.5.0 to 0.9.1 delivered no log without metadata** (`"metadata": null`), and lost the rest of its batch with it
+- 0.9.2 sent neither
+
+Logs lost this way are gone: the client dropped them when the server refused them.
+
+### Fixed
+
+- Absent fields are left out of what is sent. A `null` you put inside metadata is kept, and one at the top of metadata no longer loses the whole entry
+- Values the server refuses are made acceptable instead of losing the batch: an empty message, a service over 100 characters, a session id that is not a GUID or a span id that is not 16 hex characters (both moved into the metadata), a time with an offset or without a zone
+- Bodies of the log route are no longer compressed: the server does not decompress them
+- A refused batch is reported once, with the reason of the server
+- A log outside any trace has no `trace_id`; one is no longer made up for each entry
+- Stack frames stay innermost first, the throwing line at the top, with the innermost 100 kept, also when an entry is trimmed for size. A chain of causes is cut at 10 levels. Map keys that are not strings are kept as text, byte arrays are described, integers beyond 2^53 are sent as text, and long values are cut at about 10 KiB instead of 1 KiB
+
+- **The SDK could crash an Android app.** While the server was unreachable, the automatic flush threw `CircuitBreakerOpenException` out of a coroutine with no handler. Sending now runs on a thread of its own and throws nothing into the application
+- **Logs were lost after a server outage.** The client sent its whole backlog in one request, discarded batches while the circuit breaker was open without counting them, and gave up a batch after 3 retries. Logs are now kept in the buffer and sent in order, at most 1000 per request
+- One value that could not be serialised (a cycle, a failing `toString`) lost the whole batch
+- A full buffer threw `BufferFullException` into the application
+- A request to a server that never answered had no overall timeout
+
+### Changed
+
+- Defaults: `maxBufferSize` 20 000 (was 10 000), `maxRetries` 30 (was 3), `circuitBreakerReset` 10 s (was 30 s). New options: `maxBufferBytes`, `maxBatchBytes`, `flushTimeout`, `requestTimeout`. `circuitBreakerThreshold = 0` disables the breaker
+- A full buffer drops the oldest entry. `log` no longer throws `BufferFullException` and `flush` no longer throws `CircuitBreakerOpenException`; `flush(timeout)` returns whether everything went
+- New option `hostname` (the host's own name by default, `""` for none), sent with logs and as `host.name` on spans
+- A batch refused with 400 or 413 is split, and after two batches of 10 or more refused in full the following ones are sent once and dropped until one is accepted; entries over 100 KiB are trimmed; span bodies over 1 MiB are compressed
+- The preset sends spans as OTLP/JSON with the same delivery rules, instead of the OpenTelemetry batch processor and exporter. `LogTideOpenTelemetry.spanMetrics()` reports them
+- The added constructor parameters of `LogTideClientOptions` need callers compiled against 0.10 to be recompiled
+
+### Added
+
+- **New module `logtide-ai`**: records calls to language models as spans with the OpenTelemetry GenAI attributes (model, token usage with cached tokens, finish reasons, conversation id, error type). Needs the preset of `logtide-otel`; without it the wrapped clients record nothing
+- `wrapOpenAI` for `com.openai:openai-java` (chat completions, responses, completions, embeddings) and `wrapAnthropic` for `com.anthropic:anthropic-java` (messages, stable and beta), synchronous, asynchronous and streaming, including the tool runner and message threads. Both clients are optional dependencies
+- `startAiCall` for any other provider and for tool executions, `withConversation` and `withConversationSuspend`
+- Content capture is off by default. When on, images and files are reduced to type and size, their links are removed, and each attribute is kept under 10 240 characters
+- The client returned by `wrapAnthropic` keeps the client's own OpenTelemetry spans silent while LogTide is initialised, so that a call is not counted twice; `AiOptions.keepClientTelemetry` leaves them on
+- Calls still open when the tracer provider shuts down or the JVM exits are ended with what they received
+- `ScopeContext.currentOrNull()`, `LogTideOpenTelemetry.tracer()`, `LogTideOpenTelemetry.beforeShutdown()` and `LogTideOpenTelemetry.openSpansProcessor()`
+
 ## [0.10.0] - 2026-12-17
 
 ### Added
